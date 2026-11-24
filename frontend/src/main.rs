@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::os::fd::AsFd;
 use tracing::{debug, info, warn};
 
@@ -207,8 +207,8 @@ fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let conn = Connection::connect_to_env().context("connect to wayland")?;
-    let (globals, mut event_queue) = registry_queue_init(&conn).context("registry")?;
+    let conn = Connection::connect_to_env().map_err(|e| anyhow::anyhow!("connect to wayland: {e}"))?;
+    let (globals, mut event_queue) = registry_queue_init(&conn).map_err(|e| anyhow::anyhow!("registry: {e}"))?;
     let qh = event_queue.handle();
 
     let mut app = App::new();
@@ -241,7 +241,10 @@ fn main() -> Result<()> {
     info!("reji daemon started");
 
     while app.running {
-        event_queue.blocking_dispatch(&mut app).context("dispatch")?;
+        if let Err(e) = event_queue.blocking_dispatch(&mut app) {
+            warn!("dispatch error: {:#}", e);
+            break;
+        }
     }
 
     Ok(())
