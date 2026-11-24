@@ -14,8 +14,10 @@
 ## Архитектура
 Проект разделен на 3 независимых слоя (крейта/модуля):
 1. `frontend` — цикл событий Wayland (`wayland-client` / `smithay-client-toolkit`), работа с `zwp_input_method_v2`, `zwp_virtual_keyboard_v1`, `xkbcommon` и асинхронный/неблокирующий слушатель UNIX-сокета для IPC-команд (`switch`, `status`).
-2. `engines` — чистая бизнес-логика без зависимостей от Wayland. Единый трейт `InputEngine`, конечный автомат (`Idle`, `Composing`, `Selecting`), реализации для EN, RU и обертка над `mozc_server` (JP).
-3. `ui` — отрисовка `zwp_input_popup_surface_v2` (список кандидатов) с помощью `tiny-skia` и `cosmic-text`.
+2. `engines` — чистая бизнес-логика без зависимостей от Wayland. Единый трейт `InputEngine`.
+   - `EN` / `RU`: работают без UI-попапа. Накапливают текущее слово в `preedit` и автоматически исправляют опечатки (SymSpell + частотный словарь, top-1) при вводе разделителя (пробел, пунктуация, Enter). `Esc` коммитит `preedit` без исправления. Не исправлять слова с цифрами, `snake_case`/`camelCase` и слова короче 3 символов.
+   - `JP`: обертка над `mozc_server`, единственная использует состояние `Selecting` и передает список кандидатов в слой `ui`.
+3. `ui` — отрисовка `zwp_input_popup_surface_v2` (`tiny-skia` + `cosmic-text`). Используется исключительно для движков, возвращающих список кандидатов (JP).
 
 ## Правила работы с вводом (Wayland / XKB)
 - Все необработанные движком клавиши (навигация, `Enter`, `Backspace` при пустом `preedit`) **обязаны** пробрасываться в активное окно через `zwp_virtual_keyboard_v1`.

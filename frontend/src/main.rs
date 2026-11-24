@@ -44,6 +44,7 @@ struct App {
     mods_latched: u32,
     mods_locked: u32,
     group: u32,
+    pressed_virtual_keys: std::collections::HashSet<u32>,
 }
 
 impl App {
@@ -76,6 +77,7 @@ impl App {
             mods_latched: 0,
             mods_locked: 0,
             group: 0,
+            pressed_virtual_keys: std::collections::HashSet::new(),
         })
     }
 
@@ -184,6 +186,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             }
             Event::Deactivate => {
                 info!("input method deactivate");
+                if let Some(vk) = &state.vk {
+                    for &k in &state.pressed_virtual_keys {
+                        vk.key(0, k, 0);
+                    }
+                }
+                state.pressed_virtual_keys.clear();
                 if let Some(grab) = state.keyboard_grab.take() {
                     grab.release();
                 }
@@ -232,6 +240,15 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 let st: u32 = key_state.into();
                 let pressed = st == 1;
 
+                // If this key was previously forwarded as pressed, unconditionally
+                // forward the release (and any paired event) regardless of modifiers.
+                if !pressed && state.pressed_virtual_keys.remove(&key) {
+                    if let Some(vk) = &state.vk {
+                        vk.key(time, key, st);
+                    }
+                    return;
+                }
+
                 let mods_active = state.mods_depressed | state.mods_latched | state.mods_locked;
                 let ctrl = mods_active & 4 != 0;
                 let alt = mods_active & 8 != 0;
@@ -242,6 +259,11 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     let st: u32 = key_state.into();
                     if let Some(vk) = &state.vk {
                         vk.key(time, key, st);
+                    }
+                    if st == 1 {
+                        state.pressed_virtual_keys.insert(key);
+                    } else {
+                        state.pressed_virtual_keys.remove(&key);
                     }
                     return;
                 }
@@ -291,6 +313,21 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                             im.commit(state.serial);
                         }
                     }
+                    reji_engines::EngineAction::CommitAndForward(s) => {
+                        if let Some(im) = &state.input_method {
+                            im.commit_string(s);
+                            im.commit(state.serial);
+                        }
+                        let st: u32 = key_state.into();
+                        if let Some(vk) = &state.vk {
+                            vk.key(time, key, st);
+                        }
+                        if st == 1 {
+                            state.pressed_virtual_keys.insert(key);
+                        } else {
+                            state.pressed_virtual_keys.remove(&key);
+                        }
+                    }
                     reji_engines::EngineAction::SetPreedit {
                         text,
                         cursor_begin,
@@ -301,10 +338,15 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                             im.commit(state.serial);
                         }
                     }
-                    reji_engines::EngineAction::Forward => {
+                    reji_engines::EngineAction::Forward | reji_engines::EngineAction::PassThrough => {
                         let st: u32 = key_state.into();
                         if let Some(vk) = &state.vk {
                             vk.key(time, key, st);
+                        }
+                        if st == 1 {
+                            state.pressed_virtual_keys.insert(key);
+                        } else {
+                            state.pressed_virtual_keys.remove(&key);
                         }
                     }
                     reji_engines::EngineAction::Consume => {}

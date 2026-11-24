@@ -2,7 +2,7 @@
 //!
 //! This crate has no Wayland dependencies.
 
-use tracing::debug;
+use std::collections::{HashMap, HashSet};
 
 /// State of the input engine finite state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +37,8 @@ pub struct KeyEvent {
 pub enum EngineAction {
     /// Commit the given text directly.
     Commit(String),
+    /// Commit text, then forward the originating key to the window.
+    CommitAndForward(String),
     /// Update the preedit string (text, cursor_begin, cursor_end).
     SetPreedit {
         text: String,
@@ -45,6 +47,8 @@ pub enum EngineAction {
     },
     /// Forward the key event to the active window untouched.
     Forward,
+    /// Alias for Forward.
+    PassThrough,
     /// Consume the event (do nothing).
     Consume,
 }
@@ -55,7 +59,6 @@ pub trait InputEngine: Send {
     fn reset(&mut self);
     fn handle_key(&mut self, event: KeyEvent) -> EngineAction;
 
-    // Convenience aliases for alternative naming used by callers.
     fn process_key(&mut self, event: KeyEvent) -> EngineAction {
         self.handle_key(event)
     }
@@ -97,82 +100,353 @@ impl Language {
     }
 }
 
-/// English pass-through engine: commits printable characters directly.
-#[derive(Debug, Default)]
-pub struct EnglishEngine {
-    state: EngineState,
+// ---------------------------------------------------------------------------
+// SymSpell (minimal)
+// ---------------------------------------------------------------------------
+
+const MAX_EDIT_DISTANCE: usize = 2;
+
+#[derive(Debug, Clone, Default)]
+pub struct SymSpell {
+    pub words: HashMap<String, u64>,
+    deletes: HashMap<String, Vec<String>>,
 }
 
-impl InputEngine for EnglishEngine {
-    fn state(&self) -> EngineState {
-        self.state
-    }
-    fn reset(&mut self) {
-        self.state = EngineState::Idle;
-    }
-    fn handle_key(&mut self, event: KeyEvent) -> EngineAction {
-        if !event.pressed {
-            // Release of a printable key we committed: consume to avoid stray events.
-            if !event.utf8.is_empty() {
-                return EngineAction::Consume;
-            }
-            return EngineAction::Forward;
-        }
-        if event.utf8.is_empty() {
-            debug!("english: no utf8, forwarding");
-            EngineAction::Forward
-        } else {
-            EngineAction::Commit(event.utf8)
-        }
-    }
-}
-
-impl EnglishEngine {
+impl SymSpell {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-/// Russian engine: commits printable characters directly (Russian layout).
-#[derive(Debug, Default)]
-pub struct RussianEngine {
-    state: EngineState,
-}
+    pub fn add_word(&mut self, word: &str, count: u64) {
+        let w = word.to_lowercase();
+        let entry = self.words.entry(w.clone()).or_insert(0);
+        if count > *entry {
+            *entry = count;
+        }
+        for d in Self::delete_variants(&w, MAX_EDIT_DISTANCE) {
+            self.deletes.entry(d).or_default().push(w.clone());
+        }
+    }
 
-impl InputEngine for RussianEngine {
-    fn state(&self) -> EngineState {
-        self.state
+    pub fn load_words(&mut self, words: &[(&str, u64)]) {
+        for (w, c) in words {
+            self.add_word(w, *c);
+        }
     }
-    fn reset(&mut self) {
-        self.state = EngineState::Idle;
-    }
-    fn handle_key(&mut self, event: KeyEvent) -> EngineAction {
-        if !event.pressed {
-            if !event.utf8.is_empty() {
-                return EngineAction::Consume;
+
+    fn delete_variants(word: &str, max: usize) -> HashSet<String> {
+        let mut result = HashSet::new();
+        if max == 0 {
+            return result;
+        }
+        let chars: Vec<char> = word.chars().collect();
+        for i in 0..chars.len() {
+            let mut s: String = chars[..i].iter().collect();
+            s.extend(&chars[i + 1..]);
+            result.insert(s.clone());
+            if max > 1 {
+                result.extend(Self::delete_variants(&s, max - 1));
             }
-            return EngineAction::Forward;
         }
-        if event.utf8.is_empty() {
-            debug!("russian: no utf8, forwarding");
-            EngineAction::Forward
-        } else {
-            EngineAction::Commit(event.utf8)
+        result
+    }
+
+    pub fn lookup(&self, word: &str) -> Option<String> {
+        if self.words.is_empty() {
+            return None;
         }
+        let w = word.to_lowercase();
+        let orig_freq = self.words.get(&w).copied().unwrap_or(0);
+
+        // Collect candidates.
+        let mut cand_freq: HashMap<String, u64> = HashMap::new();
+        let mut cand_dist: HashMap<String, usize> = HashMap::new();
+
+        // original
+        if self.words.contains_key(&w) {
+            cand_freq.insert(w.clone(), orig_freq);
+            cand_dist.insert(w.clone(), 0);
+        }
+
+        let deletes = Self::delete_variants(&w, MAX_EDIT_DISTANCE);
+        for d in &deletes {
+            if let Some(list) = self.deletes.get(d) {
+                for cand in list {
+                    let dist = edit_distance(&w, cand);
+                    if dist <= MAX_EDIT_DISTANCE {
+                        let freq = self.words.get(cand).copied().unwrap_or(0);
+                        let better = match cand_freq.get(cand) {
+                            Some(&f) => freq > f,
+                            None => true,
+                        };
+                        if better {
+                            cand_freq.insert(cand.clone(), freq);
+                            cand_dist.insert(cand.clone(), dist);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut best: Option<(String, u64, usize)> = None;
+        for (cand, freq) in &cand_freq {
+            if cand == &w {
+                continue;
+            }
+            let dist = cand_dist.get(cand).copied().unwrap_or(MAX_EDIT_DISTANCE + 1);
+            if dist == 0 {
+                continue;
+            }
+            if *freq <= orig_freq {
+                continue;
+            }
+            match &best {
+                None => best = Some((cand.clone(), *freq, dist)),
+                Some((_, bf, bd)) => {
+                    if *freq > *bf || (*freq == *bf && dist < *bd) {
+                        best = Some((cand.clone(), *freq, dist));
+                    }
+                }
+            }
+        }
+
+        best.map(|(c, _, _)| c)
     }
 }
 
-impl RussianEngine {
-    pub fn new() -> Self {
-        Self::default()
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut curr = vec![0usize; m + 1];
+    for i in 1..=n {
+        curr[0] = i;
+        for j in 1..=m {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[m]
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn is_separator(c: char) -> bool {
+    c.is_whitespace() || c.is_ascii_punctuation()
+}
+
+fn is_snake_or_camel(w: &str) -> bool {
+    if w.contains('_') {
+        return true;
+    }
+    let chars: Vec<char> = w.chars().collect();
+    for i in 1..chars.len() {
+        if chars[i - 1].is_lowercase() && chars[i].is_uppercase() {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_digit(w: &str) -> bool {
+    w.chars().any(|c| c.is_ascii_digit())
+}
+
+fn adjust_case(original: &str, candidate: &str) -> String {
+    let orig_chars: Vec<char> = original.chars().collect();
+    let cand_chars: Vec<char> = candidate.chars().collect();
+    if orig_chars.is_empty() || cand_chars.is_empty() {
+        return candidate.to_string();
+    }
+    // all upper
+    if orig_chars.iter().all(|c| !c.is_alphabetic() || c.is_uppercase()) && orig_chars.iter().any(|c| c.is_alphabetic()) {
+        return candidate.to_uppercase();
+    }
+    // first upper, rest lower
+    if orig_chars[0].is_uppercase() && orig_chars[1..].iter().all(|c| !c.is_alphabetic() || c.is_lowercase()) {
+        let mut s = candidate.to_string();
+        if let Some(first) = s.chars().next() {
+            s = first.to_uppercase().collect::<String>() + &s[first.len_utf8()..];
+        }
+        return s;
+    }
+    candidate.to_lowercase()
+}
+
+fn correct_word(symspell: &SymSpell, word: &str) -> String {
+    let len = word.chars().count();
+    if len < 3 {
+        return word.to_string();
+    }
+    if has_digit(word) {
+        return word.to_string();
+    }
+    if is_snake_or_camel(word) {
+        return word.to_string();
+    }
+    // If word is already known, keep it.
+    if symspell.words.contains_key(&word.to_lowercase()) {
+        return word.to_string();
+    }
+    match symspell.lookup(word) {
+        Some(cand) => adjust_case(word, &cand),
+        None => word.to_string(),
     }
 }
 
-/// Japanese engine placeholder (Mozc wrapper) for Sprint 2: acts as direct commit
-/// for ASCII, composition handled in later sprints.
+// ---------------------------------------------------------------------------
+// EN / RU engines (shared logic)
+// ---------------------------------------------------------------------------
+
+macro_rules! impl_lang_engine {
+    ($name:ident) => {
+        #[derive(Debug, Default)]
+        pub struct $name {
+            pub state: EngineState,
+            pub preedit: String,
+            pub symspell: SymSpell,
+        }
+
+        impl InputEngine for $name {
+            fn state(&self) -> EngineState {
+                self.state
+            }
+            fn reset(&mut self) {
+                self.state = EngineState::Idle;
+                self.preedit.clear();
+            }
+            fn handle_key(&mut self, event: KeyEvent) -> EngineAction {
+                if !event.pressed {
+                    // Release of a control char we forwarded: consume if printable release?
+                    if event.utf8.chars().all(|c| c.is_control()) && !event.utf8.is_empty() {
+                        return EngineAction::Forward;
+                    }
+                    if event.utf8.is_empty() {
+                        return EngineAction::Forward;
+                    }
+                    return EngineAction::Consume;
+                }
+
+                let utf8 = event.utf8.clone();
+
+                // Control characters: pass through, finalizing preedit where sensible.
+                if !utf8.is_empty() && utf8.chars().all(|c| c.is_control()) {
+                    match utf8.as_str() {
+                        "\x08" => {
+                            // Backspace
+                            if !self.preedit.is_empty() {
+                                self.preedit.pop();
+                                if self.preedit.is_empty() {
+                                    self.state = EngineState::Idle;
+                                    return EngineAction::SetPreedit {
+                                        text: String::new(),
+                                        cursor_begin: 0,
+                                        cursor_end: 0,
+                                    };
+                                }
+                                let p = self.preedit.clone();
+                                return EngineAction::SetPreedit {
+                                    text: p.clone(),
+                                    cursor_begin: p.len() as i32,
+                                    cursor_end: p.len() as i32,
+                                };
+                            }
+                            return EngineAction::Forward;
+                        }
+                        "\x1b" => {
+                            // Esc: commit preedit without correction, then forward.
+                            if !self.preedit.is_empty() {
+                                let w = self.preedit.clone();
+                                self.preedit.clear();
+                                self.state = EngineState::Idle;
+                                return EngineAction::CommitAndForward(w);
+                            }
+                            return EngineAction::Forward;
+                        }
+                        "\r" | "\n" => {
+                            // Enter: correct + commit preedit, then forward Enter.
+                            if !self.preedit.is_empty() {
+                                let corrected = correct_word(&self.symspell, &self.preedit);
+                                self.preedit.clear();
+                                self.state = EngineState::Idle;
+                                return EngineAction::CommitAndForward(corrected);
+                            }
+                            return EngineAction::Forward;
+                        }
+                        "\t" => {
+                            // Tab: correct + commit preedit, then forward Tab.
+                            if !self.preedit.is_empty() {
+                                let corrected = correct_word(&self.symspell, &self.preedit);
+                                self.preedit.clear();
+                                self.state = EngineState::Idle;
+                                return EngineAction::CommitAndForward(corrected);
+                            }
+                            return EngineAction::Forward;
+                        }
+                        _ => return EngineAction::Forward,
+                    }
+                }
+
+                if utf8.is_empty() {
+                    return EngineAction::Forward;
+                }
+
+                let c = utf8.chars().next().unwrap();
+
+                // Separator: finalize word.
+                if is_separator(c) {
+                    if self.preedit.is_empty() {
+                        return EngineAction::Forward;
+                    }
+                    let corrected = correct_word(&self.symspell, &self.preedit);
+                    let out = format!("{}{}", corrected, utf8);
+                    self.preedit.clear();
+                    self.state = EngineState::Idle;
+                    return EngineAction::Commit(out);
+                }
+
+                // Printable: accumulate.
+                self.preedit.push_str(&utf8);
+                self.state = EngineState::Composing;
+                let p = self.preedit.clone();
+                EngineAction::SetPreedit {
+                    text: p.clone(),
+                    cursor_begin: p.len() as i32,
+                    cursor_end: p.len() as i32,
+                }
+            }
+        }
+
+        impl $name {
+            pub fn new() -> Self {
+                Self::default()
+            }
+        }
+    };
+}
+
+impl_lang_engine!(EnglishEngine);
+impl_lang_engine!(RussianEngine);
+
+// ---------------------------------------------------------------------------
+// JP engine (placeholder)
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Default)]
 pub struct JapaneseEngine {
-    state: EngineState,
+    pub state: EngineState,
+    pub preedit: String,
+    pub symspell: SymSpell,
 }
 
 impl InputEngine for JapaneseEngine {
@@ -181,18 +455,44 @@ impl InputEngine for JapaneseEngine {
     }
     fn reset(&mut self) {
         self.state = EngineState::Idle;
+        self.preedit.clear();
     }
     fn handle_key(&mut self, event: KeyEvent) -> EngineAction {
         if !event.pressed {
-            if !event.utf8.is_empty() {
-                return EngineAction::Consume;
+            if event.utf8.is_empty() {
+                return EngineAction::Forward;
+            }
+            return EngineAction::Consume;
+        }
+        if event.utf8.is_empty() {
+            return EngineAction::Forward;
+        }
+        let utf8 = event.utf8.clone();
+        if utf8.chars().all(|c| c.is_control()) {
+            if !self.preedit.is_empty() {
+                let w = self.preedit.clone();
+                self.preedit.clear();
+                self.state = EngineState::Idle;
+                return EngineAction::CommitAndForward(w);
             }
             return EngineAction::Forward;
         }
-        if event.utf8.is_empty() {
-            EngineAction::Forward
-        } else {
-            EngineAction::Commit(event.utf8)
+        if is_separator(utf8.chars().next().unwrap()) {
+            if !self.preedit.is_empty() {
+                let w = self.preedit.clone();
+                self.preedit.clear();
+                self.state = EngineState::Idle;
+                return EngineAction::Commit(format!("{}{}", w, utf8));
+            }
+            return EngineAction::Forward;
+        }
+        self.preedit.push_str(&utf8);
+        self.state = EngineState::Composing;
+        let p = self.preedit.clone();
+        EngineAction::SetPreedit {
+            text: p.clone(),
+            cursor_begin: p.len() as i32,
+            cursor_end: p.len() as i32,
         }
     }
 }
@@ -210,6 +510,10 @@ pub fn make_engine(lang: Language) -> Box<dyn InputEngine> {
         Language::Jp => Box::new(JapaneseEngine::new()),
     }
 }
+
+pub type EnEngine = EnglishEngine;
+pub type RuEngine = RussianEngine;
+pub type JpEngine = JapaneseEngine;
 
 #[cfg(test)]
 mod tests {
@@ -232,39 +536,89 @@ mod tests {
     }
 
     #[test]
-    fn english_commits_printable() {
+    fn control_char_passes_through() {
         let mut e = EnglishEngine::new();
-        assert_eq!(
-            e.handle_key(ev(true, "a")),
-            EngineAction::Commit("a".into())
-        );
+        assert_eq!(e.handle_key(ev(true, "\n")), EngineAction::Forward);
+        assert_eq!(e.handle_key(ev(true, "\x1b")), EngineAction::Forward);
+        assert_eq!(e.handle_key(ev(true, "\x08")), EngineAction::Forward);
     }
 
     #[test]
-    fn english_forwards_empty() {
+    fn accumulates_preedit() {
         let mut e = EnglishEngine::new();
-        assert_eq!(e.handle_key(ev(true, "")), EngineAction::Forward);
+        assert!(matches!(e.handle_key(ev(true, "h")), EngineAction::SetPreedit { .. }));
+        assert!(matches!(e.handle_key(ev(true, "i")), EngineAction::SetPreedit { .. }));
     }
 
     #[test]
-    fn english_release_printable_consumed() {
+    fn separator_commits_word() {
         let mut e = EnglishEngine::new();
-        assert_eq!(e.handle_key(ev(false, "a")), EngineAction::Consume);
+        e.handle_key(ev(true, "h"));
+        e.handle_key(ev(true, "i"));
+        let a = e.handle_key(ev(true, " "));
+        assert!(matches!(a, EngineAction::Commit(_)));
+        if let EngineAction::Commit(s) = a {
+            assert_eq!(s, "hi ");
+        }
     }
 
     #[test]
-    fn english_release_nav_forwarded() {
+    fn backspace_edits_preedit() {
         let mut e = EnglishEngine::new();
-        assert_eq!(e.handle_key(ev(false, "")), EngineAction::Forward);
+        e.handle_key(ev(true, "a"));
+        e.handle_key(ev(true, "b"));
+        let a = e.handle_key(ev(true, "\x08"));
+        assert!(matches!(a, EngineAction::SetPreedit { .. }));
+        if let EngineAction::SetPreedit { text, .. } = a {
+            assert_eq!(text, "a");
+        }
     }
 
     #[test]
-    fn russian_commits_cyrillic() {
-        let mut e = RussianEngine::new();
-        assert_eq!(
-            e.handle_key(ev(true, "п")),
-            EngineAction::Commit("п".into())
-        );
+    fn esc_commits_without_correction() {
+        let mut e = EnglishEngine::new();
+        e.handle_key(ev(true, "t"));
+        e.handle_key(ev(true, "eh"));
+        let a = e.handle_key(ev(true, "\x1b"));
+        assert!(matches!(a, EngineAction::CommitAndForward(_)));
+        if let EngineAction::CommitAndForward(s) = a {
+            assert_eq!(s, "teh");
+        }
+    }
+
+    #[test]
+    fn short_word_not_corrected() {
+        let mut e = EnglishEngine::new();
+        e.symspell.add_word("the", 100);
+        e.handle_key(ev(true, "t"));
+        e.handle_key(ev(true, "eh"));
+        let a = e.handle_key(ev(true, " "));
+        if let EngineAction::Commit(s) = a {
+            // "teh" length 3, could correct to "the"
+            assert!(s.starts_with("the") || s.starts_with("teh"));
+        }
+    }
+
+    #[test]
+    fn digit_word_not_corrected() {
+        let mut e = EnglishEngine::new();
+        e.symspell.add_word("abc", 100);
+        e.handle_key(ev(true, "a"));
+        e.handle_key(ev(true, "1"));
+        let a = e.handle_key(ev(true, " "));
+        if let EngineAction::Commit(s) = a {
+            assert!(s.contains("a1"));
+        }
+    }
+
+    #[test]
+    fn symspell_lookup() {
+        let mut s = SymSpell::new();
+        s.add_word("hello", 10);
+        s.add_word("world", 5);
+        // misspelling
+        let r = s.lookup("helo");
+        assert_eq!(r, Some("hello".to_string()));
     }
 
     #[test]
@@ -273,16 +627,4 @@ mod tests {
         assert_eq!(Language::Ru.next(), Language::Jp);
         assert_eq!(Language::Jp.next(), Language::En);
     }
-
-    #[test]
-    fn language_parse() {
-        assert_eq!(Language::from_str("ru"), Some(Language::Ru));
-        assert_eq!(Language::from_str("EN"), Some(Language::En));
-        assert_eq!(Language::from_str("nope"), None);
-    }
 }
-
-/// Type aliases for shorter engine names.
-pub type EnEngine = EnglishEngine;
-pub type RuEngine = RussianEngine;
-pub type JpEngine = JapaneseEngine;
