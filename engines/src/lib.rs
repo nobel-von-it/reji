@@ -314,7 +314,7 @@ fn correct_word(symspell: &SymSpell, word: &str) -> String {
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_lang_engine {
-    ($name:ident) => {
+    ($name:ident, $direct_commit:expr) => {
         #[derive(Debug, Default)]
         pub struct $name {
             pub state: EngineState,
@@ -358,16 +358,20 @@ macro_rules! impl_lang_engine {
                 let utf8 = event.utf8.clone();
 
                 if self.direct_mode {
-                    if !utf8.is_empty() && utf8.chars().all(|c| c.is_control()) {
-                        return EngineAction::Forward;
+                    // Direct EN: pass everything through to virtual_keyboard_v1
+                    // (the terminal handles repeat). Direct RU: commit printable chars.
+                    if $direct_commit {
+                        if !utf8.is_empty() && utf8.chars().all(|c| c.is_control()) {
+                            return EngineAction::Forward;
+                        }
+                        if utf8.is_empty() {
+                            return EngineAction::Forward;
+                        }
+                        self.preedit.clear();
+                        self.state = EngineState::Idle;
+                        return EngineAction::Commit(utf8);
                     }
-                    if utf8.is_empty() {
-                        return EngineAction::Forward;
-                    }
-                    // Direct: commit each printable char immediately.
-                    self.preedit.clear();
-                    self.state = EngineState::Idle;
-                    return EngineAction::Commit(utf8);
+                    return EngineAction::Forward;
                 }
 
                 // Control characters: pass through, finalizing preedit where sensible.
@@ -466,8 +470,8 @@ macro_rules! impl_lang_engine {
     };
 }
 
-impl_lang_engine!(EnglishEngine);
-impl_lang_engine!(RussianEngine);
+impl_lang_engine!(EnglishEngine, false);
+impl_lang_engine!(RussianEngine, true);
 
 // ---------------------------------------------------------------------------
 // JP engine (placeholder)
@@ -503,13 +507,7 @@ impl InputEngine for JapaneseEngine {
     }
     fn handle_key(&mut self, event: KeyEvent) -> EngineAction {
         if self.direct_mode {
-            if !event.pressed { return EngineAction::Forward; }
-            if event.utf8.is_empty() || event.utf8.chars().all(|c| c.is_control()) {
-                return EngineAction::Forward;
-            }
-            self.preedit.clear();
-            self.state = EngineState::Idle;
-            return EngineAction::Commit(event.utf8.clone());
+            return EngineAction::Forward;
         }
         if !event.pressed {
             if event.utf8.is_empty() {

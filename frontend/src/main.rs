@@ -7,6 +7,9 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
+use calloop::channel::{self, Event as ChannelEvent, Sender};
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::RegistrationToken;
 use tracing::{debug, info, warn};
 
 use wayland_client::globals::registry_queue_init;
@@ -22,6 +25,18 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 };
 
 use xkbcommon::xkb::{self, Context, Keymap, State as XkbState};
+
+#[derive(Debug, Clone)]
+struct RepeatState {
+    keycode: u32,
+    utf8: String,
+    modifiers: reji_engines::Modifiers,
+}
+
+enum RepeatMsg {
+    Start { delay: Duration, interval: Duration },
+    Stop,
+}
 
 struct App {
     seat: Option<WlSeat>,
@@ -49,10 +64,16 @@ struct App {
     is_direct_mode: Arc<AtomicBool>,
     content_direct: bool,
     prev_direct: bool,
+
+    repeat_rate: u32,
+    repeat_delay: u32,
+    repeat: Option<RepeatState>,
+    repeat_token: Option<RegistrationToken>,
+    repeat_tx: Sender<RepeatMsg>,
 }
 
 impl App {
-    fn new(is_direct_mode: Arc<AtomicBool>) -> Result<Self> {
+    fn new(is_direct_mode: Arc<AtomicBool>, repeat_tx: Sender<RepeatMsg>) -> Result<Self> {
         let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
         let en_km =
             Keymap::new_from_names(&ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
@@ -85,13 +106,120 @@ impl App {
             is_direct_mode,
             content_direct: false,
             prev_direct: false,
+            repeat_rate: 0,
+            repeat_delay: 0,
+            repeat: None,
+            repeat_token: None,
+            repeat_tx,
         })
     }
 
     pub fn switch_language(&mut self) {
+        self.stop_repeat();
         self.lang = self.lang.next();
         self.engine = reji_engines::make_engine(self.lang);
         info!("switched language to {}", self.lang.as_str());
+    }
+
+    pub fn stop_repeat(&mut self) {
+        if self.repeat.is_some() || self.repeat_token.is_some() {
+            let _ = self.repeat_tx.send(RepeatMsg::Stop);
+        }
+        self.repeat = None;
+        self.repeat_token = None;
+    }
+
+    fn apply_action(
+        &mut self,
+        action: reji_engines::EngineAction,
+        time: u32,
+        key: u32,
+        st: u32,
+    ) -> bool {
+        match action {
+            reji_engines::EngineAction::Commit(s) => {
+                if let Some(im) = &self.input_method {
+                    im.commit_string(s);
+                    im.commit(self.serial);
+                }
+                false
+            }
+            reji_engines::EngineAction::CommitAndForward(s) => {
+                if let Some(im) = &self.input_method {
+                    im.commit_string(s);
+                    im.commit(self.serial);
+                }
+                if let Some(vk) = &self.vk {
+                    vk.key(time, key, st);
+                }
+                if st == 1 {
+                    self.pressed_virtual_keys.insert(key);
+                } else {
+                    self.pressed_virtual_keys.remove(&key);
+                }
+                true
+            }
+            reji_engines::EngineAction::SetPreedit {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                if let Some(im) = &self.input_method {
+                    im.set_preedit_string(text, cursor_begin, cursor_end);
+                    im.commit(self.serial);
+                }
+                false
+            }
+            reji_engines::EngineAction::Forward | reji_engines::EngineAction::PassThrough => {
+                if let Some(vk) = &self.vk {
+                    vk.key(time, key, st);
+                }
+                if st == 1 {
+                    self.pressed_virtual_keys.insert(key);
+                } else {
+                    self.pressed_virtual_keys.remove(&key);
+                }
+                true
+            }
+            reji_engines::EngineAction::Consume => false,
+        }
+    }
+
+    fn repeat_fire(&mut self, keycode: u32) {
+        let state = match self.repeat.as_ref() {
+            Some(r) if r.keycode == keycode => r.clone(),
+            _ => return,
+        };
+        let ev = reji_engines::KeyEvent {
+            pressed: true,
+            keycode: state.keycode,
+            keysym: 0,
+            utf8: state.utf8.clone(),
+            modifiers: state.modifiers,
+        };
+        let action = self.engine.handle_key(ev);
+        let _ = self.apply_action(action, 0, state.keycode, 1);
+    }
+
+    fn is_modifier_key(&self, keycode: u32) -> bool {
+        let sym: u32 = match self.lang {
+            Language::En => self.en_xkb.key_get_one_sym(xkb::Keycode::new(keycode + 8)).into(),
+            Language::Ru => self.ru_xkb.key_get_one_sym(xkb::Keycode::new(keycode + 8)).into(),
+            Language::Jp => self.en_xkb.key_get_one_sym(xkb::Keycode::new(keycode + 8)).into(),
+        };
+        matches!(
+            sym,
+            xkb::keysyms::KEY_Shift_L
+                | xkb::keysyms::KEY_Shift_R
+                | xkb::keysyms::KEY_Control_L
+                | xkb::keysyms::KEY_Control_R
+                | xkb::keysyms::KEY_Alt_L
+                | xkb::keysyms::KEY_Alt_R
+                | xkb::keysyms::KEY_Super_L
+                | xkb::keysyms::KEY_Super_R
+                | xkb::keysyms::KEY_ISO_Level3_Shift
+                | xkb::keysyms::KEY_Caps_Lock
+        )
     }
 }
 
@@ -199,6 +327,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                     }
                 }
                 state.pressed_virtual_keys.clear();
+                state.stop_repeat();
                 state.content_direct = false;
                 state.prev_direct = false;
                 state.engine.set_direct_mode(state.is_direct_mode.load(Ordering::Relaxed));
@@ -254,6 +383,13 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
             } => {
                 let st: u32 = key_state.into();
                 let pressed = st == 1;
+
+                // Cancel active repeat on release of the repeated key or any other key event.
+                if let Some(r) = state.repeat.as_ref() {
+                    if !pressed || r.keycode != key {
+                        state.stop_repeat();
+                    }
+                }
 
                 // If this key was previously forwarded as pressed, unconditionally
                 // forward the release (and any paired event) regardless of modifiers.
@@ -326,63 +462,44 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 state.prev_direct = direct;
                 state.engine.set_direct_mode(direct);
 
+                let modifiers = reji_engines::Modifiers {
+                    ctrl,
+                    alt,
+                    super_key: superk,
+                    shift: mods_active & 1 != 0,
+                };
                 let ev = reji_engines::KeyEvent {
                     pressed,
                     keycode: key,
                     keysym: 0,
                     utf8: utf8.clone(),
-                    modifiers: reji_engines::Modifiers {
-                        ctrl,
-                        alt,
-                        super_key: superk,
-                        shift: mods_active & 1 != 0,
-                    },
+                    modifiers,
                 };
                 let action = state.engine.handle_key(ev);
-                match action {
-                    reji_engines::EngineAction::Commit(s) => {
-                        if let Some(im) = &state.input_method {
-                            im.commit_string(s);
-                            im.commit(state.serial);
-                        }
-                    }
-                    reji_engines::EngineAction::CommitAndForward(s) => {
-                        if let Some(im) = &state.input_method {
-                            im.commit_string(s);
-                            im.commit(state.serial);
-                        }
-                        let st: u32 = key_state.into();
-                        if let Some(vk) = &state.vk {
-                            vk.key(time, key, st);
-                        }
-                        if st == 1 {
-                            state.pressed_virtual_keys.insert(key);
-                        } else {
-                            state.pressed_virtual_keys.remove(&key);
-                        }
-                    }
-                    reji_engines::EngineAction::SetPreedit {
-                        text,
-                        cursor_begin,
-                        cursor_end,
-                    } => {
-                        if let Some(im) = &state.input_method {
-                            im.set_preedit_string(text, cursor_begin, cursor_end);
-                            im.commit(state.serial);
-                        }
-                    }
-                    reji_engines::EngineAction::Forward | reji_engines::EngineAction::PassThrough => {
-                        let st: u32 = key_state.into();
-                        if let Some(vk) = &state.vk {
-                            vk.key(time, key, st);
-                        }
-                        if st == 1 {
-                            state.pressed_virtual_keys.insert(key);
-                        } else {
-                            state.pressed_virtual_keys.remove(&key);
-                        }
-                    }
-                    reji_engines::EngineAction::Consume => {}
+                let handled_for_repeat = matches!(
+                    action,
+                    reji_engines::EngineAction::Commit(_)
+                        | reji_engines::EngineAction::SetPreedit { .. }
+                );
+                let forwarded_to_vk = state.apply_action(action, time, key, st);
+
+                // Start auto-repeat for engine-handled printable keys.
+                if pressed
+                    && handled_for_repeat
+                    && !forwarded_to_vk
+                    && state.repeat_rate > 0
+                    && !state.is_modifier_key(key)
+                {
+                    state.repeat = Some(RepeatState {
+                        keycode: key,
+                        utf8: utf8.clone(),
+                        modifiers,
+                    });
+                    let interval_ms = 1000u64 / state.repeat_rate as u64;
+                    let _ = state.repeat_tx.send(RepeatMsg::Start {
+                        delay: Duration::from_millis(state.repeat_delay as u64),
+                        interval: Duration::from_millis(interval_ms),
+                    });
                 }
             }
             GrabEvent::Modifiers {
@@ -407,7 +524,12 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 }
             }
             GrabEvent::RepeatInfo { rate, delay } => {
-                let _ = (rate, delay);
+                state.repeat_rate = rate.max(0) as u32;
+                state.repeat_delay = delay.max(0) as u32;
+                if rate == 0 {
+                    state.stop_repeat();
+                }
+                debug!("repeat_info rate={} delay={}", rate, delay);
             }
             _ => {}
         }
@@ -536,7 +658,8 @@ fn main() -> Result<()> {
         }
     });
 
-    let mut app = App::new(is_direct_mode.clone())?;
+    let (repeat_tx, repeat_channel) = channel::channel::<RepeatMsg>();
+    let mut app = App::new(is_direct_mode.clone(), repeat_tx)?;
 
     // bind managers
     if let Ok(m) = globals.bind::<ZwpInputMethodManagerV2, _, _>(&qh, 1..=1, ()) {
@@ -571,6 +694,39 @@ fn main() -> Result<()> {
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
     let handle = event_loop.handle();
+
+    // Repeat command channel.
+    let repeat_handle = handle.clone();
+    handle
+        .insert_source(repeat_channel, move |msg, _, app| {
+            match msg {
+                ChannelEvent::Msg(RepeatMsg::Start { delay, interval }) => {
+                    if let Some(tok) = app.repeat_token.take() {
+                        repeat_handle.remove(tok);
+                    }
+                    let timer = Timer::from_duration(delay);
+                    match repeat_handle.insert_source(timer, move |_, _, app| {
+                        let keycode = match app.repeat.as_ref() {
+                            Some(r) => r.keycode,
+                            None => return TimeoutAction::Drop,
+                        };
+                        app.repeat_fire(keycode);
+                        TimeoutAction::ToDuration(interval)
+                    }) {
+                        Ok(tok) => app.repeat_token = Some(tok),
+                        Err(e) => warn!("failed to insert repeat timer: {e}"),
+                    }
+                }
+                ChannelEvent::Msg(RepeatMsg::Stop) => {
+                    if let Some(tok) = app.repeat_token.take() {
+                        repeat_handle.remove(tok);
+                    }
+                    app.repeat = None;
+                }
+                ChannelEvent::Closed => {}
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("insert repeat channel: {e}"))?;
 
     let wayland_source = WaylandSource::new(conn, event_queue);
     wayland_source
