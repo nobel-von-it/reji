@@ -126,18 +126,14 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 info!("input method activate");
                 // grab keyboard
                 if state.keyboard_grab.is_none() {
-                    match proxy.grab_keyboard(qh, ()) {
-                        grab => {
-                            state.keyboard_grab = Some(grab);
-                        }
-                    }
+                    let grab = proxy.grab_keyboard(qh, ());
+                    state.keyboard_grab = Some(grab);
                 }
                 // create virtual keyboard if needed
                 if state.vk.is_none() {
                     if let (Some(mgr), Some(seat)) = (&state.vk_manager, &state.seat) {
-                        match mgr.create_virtual_keyboard(seat, qh, ()) {
-                            vk => state.vk = Some(vk),
-                        }
+                        let vk = mgr.create_virtual_keyboard(seat, qh, ());
+                        state.vk = Some(vk);
                     }
                 }
             }
