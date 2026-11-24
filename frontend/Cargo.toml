@@ -1,0 +1,20 @@
+[package]
+name = "reji-frontend"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "reji"
+path = "src/main.rs"
+
+[dependencies]
+reji-engines = { path = "../engines" }
+reji-ui = { path = "../ui" }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["unstable"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+smithay-client-toolkit = { version = "0.20", features = ["calloop"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow.workspace = true
+libc = "0.2"
