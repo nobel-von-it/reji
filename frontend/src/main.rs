@@ -3,6 +3,7 @@ use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use reji_engines::{InputEngine, Language};
 use std::io::{Read, Write};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
@@ -45,10 +46,13 @@ struct App {
     mods_locked: u32,
     group: u32,
     pressed_virtual_keys: std::collections::HashSet<u32>,
+    is_direct_mode: Arc<AtomicBool>,
+    content_direct: bool,
+    prev_direct: bool,
 }
 
 impl App {
-    fn new() -> Result<Self> {
+    fn new(is_direct_mode: Arc<AtomicBool>) -> Result<Self> {
         let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
         let en_km =
             Keymap::new_from_names(&ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
@@ -78,6 +82,9 @@ impl App {
             mods_locked: 0,
             group: 0,
             pressed_virtual_keys: std::collections::HashSet::new(),
+            is_direct_mode,
+            content_direct: false,
+            prev_direct: false,
         })
     }
 
@@ -192,6 +199,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                     }
                 }
                 state.pressed_virtual_keys.clear();
+                state.content_direct = false;
+                state.prev_direct = false;
+                state.engine.set_direct_mode(state.is_direct_mode.load(Ordering::Relaxed));
                 if let Some(grab) = state.keyboard_grab.take() {
                     grab.release();
                 }
@@ -202,7 +212,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             }
             Event::SurroundingText { .. } => {}
             Event::TextChangeCause { .. } => {}
-            Event::ContentType { .. } => {}
+            Event::ContentType { hint: _, purpose } => {
+                let p: u32 = purpose.into();
+                // password=7? terminal=13? We compare by raw value names unknown; handle below.
+                state.content_direct = p == 8 || p == 9 || p == 13;
+                info!("content type purpose raw={}", p);
+            }
             Event::Unavailable => {
                 warn!("input method unavailable");
                 state.running = false;
@@ -292,6 +307,24 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                         state.en_xkb.update_key(xkb::Keycode::new(xkb_keycode), kd);
                     }
                 }
+
+                // Determine direct mode.
+                let direct = state.is_direct_mode.load(Ordering::Relaxed) || state.content_direct;
+                if direct && !state.prev_direct {
+                    // Flush uncommitted preedit.
+                    let fa = state.engine.flush_preedit();
+                    match fa {
+                        reji_engines::EngineAction::Commit(s) | reji_engines::EngineAction::CommitAndForward(s) => {
+                            if let Some(im) = &state.input_method {
+                                im.commit_string(s);
+                                im.commit(state.serial);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                state.prev_direct = direct;
+                state.engine.set_direct_mode(direct);
 
                 let ev = reji_engines::KeyEvent {
                     pressed,
@@ -430,7 +463,80 @@ fn main() -> Result<()> {
         registry_queue_init(&conn).map_err(|e| anyhow::anyhow!("registry: {e}"))?;
     let qh = event_queue.handle();
 
-    let mut app = App::new()?;
+    // Niri IPC thread: track focused app_id for direct mode.
+    let is_direct_mode = Arc::new(AtomicBool::new(false));
+    let is_direct_clone = is_direct_mode.clone();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let socket_path = std::env::var("NIRI_SOCKET").unwrap_or_default();
+        if socket_path.is_empty() {
+            return;
+        }
+        let stream = match UnixStream::connect(&socket_path) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut writer = stream.try_clone().ok();
+        if let Some(w) = &mut writer {
+            let _ = w.write_all(b"{\"EventStream\":null}\n");
+        }
+        let reader = BufReader::new(stream);
+        let direct_apps = ["alacritty", "kitty", "foot", "wezterm", "ghostty"];
+        let mut windows: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        let mut focused: Option<i64> = None;
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            let v: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if let Some(wc) = v.get("WindowsChanged") {
+                windows.clear();
+                if let Some(arr) = wc.get("windows").and_then(|x| x.as_array()) {
+                    for w in arr {
+                        if let (Some(id), Some(app)) = (w.get("id").and_then(|x| x.as_i64()), w.get("app_id").and_then(|x| x.as_str())) {
+                            windows.insert(id, app.to_string());
+                            if w.get("is_focused").and_then(|x| x.as_bool()).unwrap_or(false) {
+                                focused = Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(woc) = v.get("WindowOpenedOrChanged") {
+                if let Some(w) = woc.get("window") {
+                    if let (Some(id), Some(app)) = (w.get("id").and_then(|x| x.as_i64()), w.get("app_id").and_then(|x| x.as_str())) {
+                        windows.insert(id, app.to_string());
+                        if w.get("is_focused").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            focused = Some(id);
+                        }
+                    }
+                }
+            }
+            if let Some(wc) = v.get("WindowClosed") {
+                if let Some(id) = wc.get("id").and_then(|x| x.as_i64()) {
+                    windows.remove(&id);
+                    if focused == Some(id) {
+                        focused = None;
+                    }
+                }
+            }
+            if let Some(wfc) = v.get("WindowFocusChanged") {
+                if let Some(id) = wfc.get("window_id").and_then(|x| x.as_i64()) {
+                    focused = Some(id);
+                }
+            }
+            // update direct flag
+            let app_id = focused.and_then(|id| windows.get(&id)).cloned().unwrap_or_default();
+            let direct = direct_apps.iter().any(|a| app_id.to_lowercase().contains(a));
+            is_direct_clone.store(direct, Ordering::Relaxed);
+        }
+    });
+
+    let mut app = App::new(is_direct_mode.clone())?;
 
     // bind managers
     if let Ok(m) = globals.bind::<ZwpInputMethodManagerV2, _, _>(&qh, 1..=1, ()) {

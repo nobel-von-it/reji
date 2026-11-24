@@ -59,6 +59,11 @@ pub trait InputEngine: Send {
     fn reset(&mut self);
     fn handle_key(&mut self, event: KeyEvent) -> EngineAction;
 
+    fn set_direct_mode(&mut self, _direct: bool) {}
+    fn flush_preedit(&mut self) -> EngineAction {
+        EngineAction::Consume
+    }
+
     fn process_key(&mut self, event: KeyEvent) -> EngineAction {
         self.handle_key(event)
     }
@@ -315,6 +320,7 @@ macro_rules! impl_lang_engine {
             pub state: EngineState,
             pub preedit: String,
             pub symspell: SymSpell,
+            pub direct_mode: bool,
         }
 
         impl InputEngine for $name {
@@ -324,6 +330,18 @@ macro_rules! impl_lang_engine {
             fn reset(&mut self) {
                 self.state = EngineState::Idle;
                 self.preedit.clear();
+            }
+            fn set_direct_mode(&mut self, direct: bool) {
+                self.direct_mode = direct;
+            }
+            fn flush_preedit(&mut self) -> EngineAction {
+                if !self.preedit.is_empty() {
+                    let w = self.preedit.clone();
+                    self.preedit.clear();
+                    self.state = EngineState::Idle;
+                    return EngineAction::Commit(w);
+                }
+                EngineAction::Consume
             }
             fn handle_key(&mut self, event: KeyEvent) -> EngineAction {
                 if !event.pressed {
@@ -338,6 +356,19 @@ macro_rules! impl_lang_engine {
                 }
 
                 let utf8 = event.utf8.clone();
+
+                if self.direct_mode {
+                    if !utf8.is_empty() && utf8.chars().all(|c| c.is_control()) {
+                        return EngineAction::Forward;
+                    }
+                    if utf8.is_empty() {
+                        return EngineAction::Forward;
+                    }
+                    // Direct: commit each printable char immediately.
+                    self.preedit.clear();
+                    self.state = EngineState::Idle;
+                    return EngineAction::Commit(utf8);
+                }
 
                 // Control characters: pass through, finalizing preedit where sensible.
                 if !utf8.is_empty() && utf8.chars().all(|c| c.is_control()) {
@@ -447,6 +478,7 @@ pub struct JapaneseEngine {
     pub state: EngineState,
     pub preedit: String,
     pub symspell: SymSpell,
+    pub direct_mode: bool,
 }
 
 impl InputEngine for JapaneseEngine {
@@ -457,7 +489,28 @@ impl InputEngine for JapaneseEngine {
         self.state = EngineState::Idle;
         self.preedit.clear();
     }
+    fn set_direct_mode(&mut self, direct: bool) {
+        self.direct_mode = direct;
+    }
+    fn flush_preedit(&mut self) -> EngineAction {
+        if !self.preedit.is_empty() {
+            let w = self.preedit.clone();
+            self.preedit.clear();
+            self.state = EngineState::Idle;
+            return EngineAction::Commit(w);
+        }
+        EngineAction::Consume
+    }
     fn handle_key(&mut self, event: KeyEvent) -> EngineAction {
+        if self.direct_mode {
+            if !event.pressed { return EngineAction::Forward; }
+            if event.utf8.is_empty() || event.utf8.chars().all(|c| c.is_control()) {
+                return EngineAction::Forward;
+            }
+            self.preedit.clear();
+            self.state = EngineState::Idle;
+            return EngineAction::Commit(event.utf8.clone());
+        }
         if !event.pressed {
             if event.utf8.is_empty() {
                 return EngineAction::Forward;
