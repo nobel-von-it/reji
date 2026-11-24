@@ -183,8 +183,9 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 }
             }
             GrabEvent::Key { serial: _, time, key, state: key_state } => {
+                let st: u32 = key_state.into();
+                debug!("grab key key={} state={} time={}", key, st, time);
                 if let Some(vk) = &state.vk {
-                    let st: u32 = key_state.into();
                     vk.key(time, key, st);
                 }
             }
