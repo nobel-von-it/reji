@@ -97,9 +97,11 @@ impl Language {
         }
     }
     pub fn next(self) -> Self {
+        // Only working languages participate in the switch cycle; JP is a
+        // placeholder for a future sprint and is not reachable via switch.
         match self {
             Language::En => Language::Ru,
-            Language::Ru => Language::Jp,
+            Language::Ru => Language::En,
             Language::Jp => Language::En,
         }
     }
@@ -675,7 +677,7 @@ mod tests {
     #[test]
     fn language_cycle() {
         assert_eq!(Language::En.next(), Language::Ru);
-        assert_eq!(Language::Ru.next(), Language::Jp);
+        assert_eq!(Language::Ru.next(), Language::En);
         assert_eq!(Language::Jp.next(), Language::En);
     }
 }

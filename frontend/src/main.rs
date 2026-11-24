@@ -34,7 +34,11 @@ struct RepeatState {
 }
 
 enum RepeatMsg {
-    Start { delay: Duration, interval: Duration },
+    Start {
+        delay: Duration,
+        interval: Duration,
+        generation: u64,
+    },
     Stop,
 }
 
@@ -70,6 +74,7 @@ struct App {
     repeat: Option<RepeatState>,
     repeat_token: Option<RegistrationToken>,
     repeat_tx: Sender<RepeatMsg>,
+    repeat_generation: u64,
 }
 
 impl App {
@@ -106,27 +111,33 @@ impl App {
             is_direct_mode,
             content_direct: false,
             prev_direct: false,
-            repeat_rate: 0,
-            repeat_delay: 0,
+            repeat_rate: 25,
+            repeat_delay: 400,
             repeat: None,
             repeat_token: None,
             repeat_tx,
+            repeat_generation: 0,
         })
     }
 
     pub fn switch_language(&mut self) {
-        self.stop_repeat();
+        self.bump_repeat();
         self.lang = self.lang.next();
         self.engine = reji_engines::make_engine(self.lang);
         info!("switched language to {}", self.lang.as_str());
     }
 
-    pub fn stop_repeat(&mut self) {
-        if self.repeat.is_some() || self.repeat_token.is_some() {
-            let _ = self.repeat_tx.send(RepeatMsg::Stop);
-        }
+    fn bump_repeat(&mut self) {
+        self.repeat_generation = self.repeat_generation.wrapping_add(1);
         self.repeat = None;
-        self.repeat_token = None;
+        if self.repeat_token.is_some() {
+            let _ = self.repeat_tx.send(RepeatMsg::Stop);
+            self.repeat_token = None;
+        }
+    }
+
+    pub fn stop_repeat(&mut self) {
+        self.bump_repeat();
     }
 
     fn apply_action(
@@ -384,12 +395,8 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 let st: u32 = key_state.into();
                 let pressed = st == 1;
 
-                // Cancel active repeat on release of the repeated key or any other key event.
-                if let Some(r) = state.repeat.as_ref() {
-                    if !pressed || r.keycode != key {
-                        state.stop_repeat();
-                    }
-                }
+                // Every key transition invalidates any pending repeat tick.
+                state.bump_repeat();
 
                 // If this key was previously forwarded as pressed, unconditionally
                 // forward the release (and any paired event) regardless of modifiers.
@@ -499,6 +506,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     let _ = state.repeat_tx.send(RepeatMsg::Start {
                         delay: Duration::from_millis(state.repeat_delay as u64),
                         interval: Duration::from_millis(interval_ms),
+                        generation: state.repeat_generation,
                     });
                 }
             }
@@ -524,12 +532,16 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 }
             }
             GrabEvent::RepeatInfo { rate, delay } => {
-                state.repeat_rate = rate.max(0) as u32;
-                state.repeat_delay = delay.max(0) as u32;
-                if rate == 0 {
-                    state.stop_repeat();
+                // Protocol order: rate (chars/sec), then delay (ms).
+                state.repeat_rate = if rate <= 0 { 0 } else { rate as u32 };
+                state.repeat_delay = if delay <= 0 { 400 } else { delay as u32 };
+                if rate <= 0 {
+                    state.bump_repeat();
                 }
-                debug!("repeat_info rate={} delay={}", rate, delay);
+                info!(
+                    "repeat_info: rate={} chars/s, delay={} ms",
+                    state.repeat_rate, state.repeat_delay
+                );
             }
             _ => {}
         }
@@ -700,12 +712,21 @@ fn main() -> Result<()> {
     handle
         .insert_source(repeat_channel, move |msg, _, app| {
             match msg {
-                ChannelEvent::Msg(RepeatMsg::Start { delay, interval }) => {
+                ChannelEvent::Msg(RepeatMsg::Start {
+                    delay,
+                    interval,
+                    generation,
+                }) => {
                     if let Some(tok) = app.repeat_token.take() {
                         repeat_handle.remove(tok);
                     }
-                    let timer = Timer::from_duration(delay);
+                    // Strictly schedule the first repeat at now + delay.
+                    let deadline = std::time::Instant::now() + delay;
+                    let timer = Timer::from_deadline(deadline);
                     match repeat_handle.insert_source(timer, move |_, _, app| {
+                        if app.repeat_generation != generation {
+                            return TimeoutAction::Drop;
+                        }
                         let keycode = match app.repeat.as_ref() {
                             Some(r) => r.keycode,
                             None => return TimeoutAction::Drop,
