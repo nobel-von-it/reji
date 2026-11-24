@@ -3,6 +3,7 @@
 //! This crate has no Wayland dependencies.
 
 use std::collections::{HashMap, HashSet};
+use tracing::info;
 
 /// State of the input engine finite state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -112,6 +113,25 @@ impl Language {
 // ---------------------------------------------------------------------------
 
 const MAX_EDIT_DISTANCE: usize = 2;
+
+/// Built-in frequency dictionaries (word count per line).
+pub const EN_DICT: &str = include_str!("dicts/en.txt");
+pub const RU_DICT: &str = include_str!("dicts/ru.txt");
+
+fn load_builtin(dict: &str) -> SymSpell {
+    let mut s = SymSpell::new();
+    for line in dict.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some(word), Some(count)) = (parts.next(), parts.next().and_then(|c| c.parse::<u64>().ok())) {
+            s.add_word(word, count);
+        }
+    }
+    s
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SymSpell {
@@ -316,7 +336,7 @@ fn correct_word(symspell: &SymSpell, word: &str) -> String {
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_lang_engine {
-    ($name:ident, $direct_commit:expr) => {
+    ($name:ident, $direct_commit:expr, $dict:expr, $dict_name:expr) => {
         #[derive(Debug, Default)]
         pub struct $name {
             pub state: EngineState,
@@ -466,14 +486,23 @@ macro_rules! impl_lang_engine {
 
         impl $name {
             pub fn new() -> Self {
-                Self::default()
+                let symspell = load_builtin($dict);
+                Self {
+                    state: EngineState::Idle,
+                    preedit: String::new(),
+                    symspell,
+                    direct_mode: false,
+                }
+            }
+            pub fn dict_len(&self) -> usize {
+                self.symspell.words.len()
             }
         }
     };
 }
 
-impl_lang_engine!(EnglishEngine, false);
-impl_lang_engine!(RussianEngine, true);
+impl_lang_engine!(EnglishEngine, false, EN_DICT, "EN");
+impl_lang_engine!(RussianEngine, true, RU_DICT, "RU");
 
 // ---------------------------------------------------------------------------
 // JP engine (placeholder)
@@ -554,6 +583,11 @@ impl JapaneseEngine {
     pub fn new() -> Self {
         Self::default()
     }
+}
+
+pub fn log_dictionary_sizes() {
+    info!("loaded {} EN dictionary words", load_builtin(EN_DICT).words.len());
+    info!("loaded {} RU dictionary words", load_builtin(RU_DICT).words.len());
 }
 
 pub fn make_engine(lang: Language) -> Box<dyn InputEngine> {
@@ -672,6 +706,40 @@ mod tests {
         // misspelling
         let r = s.lookup("helo");
         assert_eq!(r, Some("hello".to_string()));
+    }
+
+    #[test]
+    fn en_typo_corrected_on_space() {
+        let mut e = EnglishEngine::new();
+        e.handle_key(ev(true, "t"));
+        e.handle_key(ev(true, "e"));
+        e.handle_key(ev(true, "h"));
+        let a = e.handle_key(ev(true, " "));
+        if let EngineAction::Commit(s) = a {
+            assert_eq!(s, "the ");
+        } else {
+            panic!("expected commit");
+        }
+    }
+
+    #[test]
+    fn en_esc_commits_raw() {
+        let mut e = EnglishEngine::new();
+        e.handle_key(ev(true, "t"));
+        e.handle_key(ev(true, "e"));
+        e.handle_key(ev(true, "h"));
+        let a = e.handle_key(ev(true, "\x1b"));
+        if let EngineAction::CommitAndForward(s) = a {
+            assert_eq!(s, "teh");
+        } else {
+            panic!("expected commit-and-forward");
+        }
+    }
+
+    #[test]
+    fn dictionaries_loaded() {
+        assert!(EnglishEngine::new().dict_len() > 50);
+        assert!(RussianEngine::new().dict_len() > 50);
     }
 
     #[test]

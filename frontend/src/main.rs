@@ -150,6 +150,7 @@ impl App {
         match action {
             reji_engines::EngineAction::Commit(s) => {
                 if let Some(im) = &self.input_method {
+                    im.set_preedit_string(String::new(), 0, 0);
                     im.commit_string(s);
                     im.commit(self.serial);
                 }
@@ -157,6 +158,7 @@ impl App {
             }
             reji_engines::EngineAction::CommitAndForward(s) => {
                 if let Some(im) = &self.input_method {
+                    im.set_preedit_string(String::new(), 0, 0);
                     im.commit_string(s);
                     im.commit(self.serial);
                 }
@@ -459,6 +461,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     match fa {
                         reji_engines::EngineAction::Commit(s) | reji_engines::EngineAction::CommitAndForward(s) => {
                             if let Some(im) = &state.input_method {
+                                im.set_preedit_string(String::new(), 0, 0);
                                 im.commit_string(s);
                                 im.commit(state.serial);
                             }
@@ -702,6 +705,7 @@ fn main() -> Result<()> {
         app.input_method = Some(im);
     }
 
+    reji_engines::log_dictionary_sizes();
     info!("reji daemon started (socket {})", sp.display());
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
