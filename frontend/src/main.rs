@@ -7,8 +7,7 @@ use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
-    zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
-    zwp_input_method_v2::ZwpInputMethodV2,
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2, zwp_input_method_v2::ZwpInputMethodV2,
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
@@ -42,7 +41,12 @@ impl App {
 }
 
 // WlRegistry dispatch (registry_queue_init requires this; actual handling is done by RegistryState)
-impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, wayland_client::globals::GlobalListContents> for App {
+impl
+    Dispatch<
+        wayland_client::protocol::wl_registry::WlRegistry,
+        wayland_client::globals::GlobalListContents,
+    > for App
+{
     fn event(
         _state: &mut Self,
         _proxy: &wayland_client::protocol::wl_registry::WlRegistry,
@@ -182,14 +186,25 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     vk.keymap(fmt, fd.as_fd(), size);
                 }
             }
-            GrabEvent::Key { serial: _, time, key, state: key_state } => {
+            GrabEvent::Key {
+                serial: _,
+                time,
+                key,
+                state: key_state,
+            } => {
                 let st: u32 = key_state.into();
                 debug!("grab key key={} state={} time={}", key, st, time);
                 if let Some(vk) = &state.vk {
                     vk.key(time, key, st);
                 }
             }
-            GrabEvent::Modifiers { serial: _, mods_depressed, mods_latched, mods_locked, group } => {
+            GrabEvent::Modifiers {
+                serial: _,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
                 if let Some(vk) = &state.vk {
                     vk.modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
@@ -208,8 +223,10 @@ fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let conn = Connection::connect_to_env().map_err(|e| anyhow::anyhow!("connect to wayland: {e}"))?;
-    let (globals, mut event_queue) = registry_queue_init(&conn).map_err(|e| anyhow::anyhow!("registry: {e}"))?;
+    let conn =
+        Connection::connect_to_env().map_err(|e| anyhow::anyhow!("connect to wayland: {e}"))?;
+    let (globals, mut event_queue) =
+        registry_queue_init(&conn).map_err(|e| anyhow::anyhow!("registry: {e}"))?;
     let qh = event_queue.handle();
 
     let mut app = App::new();
@@ -227,7 +244,11 @@ fn main() -> Result<()> {
     }
 
     // bind first seat
-    let seat_global = globals.contents().clone_list().into_iter().find(|g| g.interface == "wl_seat");
+    let seat_global = globals
+        .contents()
+        .clone_list()
+        .into_iter()
+        .find(|g| g.interface == "wl_seat");
     if let Some(sg) = seat_global {
         let seat: WlSeat = globals.registry().bind(sg.name, sg.version.min(9), &qh, ());
         app.seat = Some(seat);
