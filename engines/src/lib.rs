@@ -3,6 +3,7 @@
 //! This crate has no Wayland dependencies.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use tracing::info;
 
 /// State of the input engine finite state machine.
@@ -114,7 +115,8 @@ impl Language {
 
 const MAX_EDIT_DISTANCE: usize = 2;
 
-/// Built-in frequency dictionaries (word count per line).
+/// Built-in frequency dictionaries (word count per line), taken from
+/// hermitdave/FrequencyWords 2018: en_50k.txt and ru_50k.txt.
 pub const EN_DICT: &str = include_str!("dicts/en.txt");
 pub const RU_DICT: &str = include_str!("dicts/ru.txt");
 
@@ -133,10 +135,27 @@ fn load_builtin(dict: &str) -> SymSpell {
     s
 }
 
+// Dictionaries are built once and shared by all engine instances. Loading 50k
+// words four times (two logs + two engines) would waste startup time and RAM.
+static EN_SYMSPELL: OnceLock<SymSpell> = OnceLock::new();
+static RU_SYMSPELL: OnceLock<SymSpell> = OnceLock::new();
+
+fn en_symspell() -> &'static SymSpell {
+    EN_SYMSPELL.get_or_init(|| load_builtin(EN_DICT))
+}
+
+fn ru_symspell() -> &'static SymSpell {
+    RU_SYMSPELL.get_or_init(|| load_builtin(RU_DICT))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SymSpell {
     pub words: HashMap<String, u64>,
-    deletes: HashMap<String, Vec<String>>,
+    // Words are stored once; the delete index keeps indices instead of
+    // cloning each word into every bucket (50k words -> millions of buckets).
+    word_list: Vec<String>,
+    word_index: HashMap<String, u32>,
+    deletes: HashMap<String, Vec<u32>>,
 }
 
 impl SymSpell {
@@ -150,8 +169,21 @@ impl SymSpell {
         if count > *entry {
             *entry = count;
         }
-        for d in Self::delete_variants(&w, MAX_EDIT_DISTANCE) {
-            self.deletes.entry(d).or_default().push(w.clone());
+
+        let idx = match self.word_index.get(&w).copied() {
+            Some(idx) => idx,
+            None => {
+                let idx = self.word_list.len() as u32;
+                self.word_list.push(w.clone());
+                self.word_index.insert(w.clone(), idx);
+                idx
+            }
+        };
+
+        let mut variants = HashSet::new();
+        Self::delete_variants(&w, MAX_EDIT_DISTANCE, &mut variants);
+        for key in variants {
+            self.deletes.entry(key).or_default().push(idx);
         }
     }
 
@@ -161,21 +193,36 @@ impl SymSpell {
         }
     }
 
-    fn delete_variants(word: &str, max: usize) -> HashSet<String> {
-        let mut result = HashSet::new();
-        if max == 0 {
-            return result;
-        }
+    /// SymSpell deletion keys: remove at most `max` characters (never more),
+    /// keeping only lengths >= 1. Generating all subsets recursively would
+    /// explode the index and make loading a 50k dictionary take tens of seconds.
+    fn delete_variants(word: &str, max: usize, result: &mut HashSet<String>) {
         let chars: Vec<char> = word.chars().collect();
-        for i in 0..chars.len() {
-            let mut s: String = chars[..i].iter().collect();
-            s.extend(&chars[i + 1..]);
-            result.insert(s.clone());
-            if max > 1 {
-                result.extend(Self::delete_variants(&s, max - 1));
+        let n = chars.len();
+        if max == 0 || n == 0 {
+            return;
+        }
+        for i in 0..n {
+            let mut one = String::with_capacity(word.len());
+            for (pos, c) in chars.iter().enumerate() {
+                if pos != i {
+                    one.push(*c);
+                }
+            }
+            result.insert(one.clone());
+            if max > 1 && n > 2 {
+                let one_chars: Vec<char> = one.chars().collect();
+                for j in 0..one_chars.len() {
+                    let mut two = String::with_capacity(one.len());
+                    for (pos, c) in one_chars.iter().enumerate() {
+                        if pos != j {
+                            two.push(*c);
+                        }
+                    }
+                    result.insert(two);
+                }
             }
         }
-        result
     }
 
     pub fn lookup(&self, word: &str) -> Option<String> {
@@ -185,59 +232,43 @@ impl SymSpell {
         let w = word.to_lowercase();
         let orig_freq = self.words.get(&w).copied().unwrap_or(0);
 
-        // Collect candidates.
-        let mut cand_freq: HashMap<String, u64> = HashMap::new();
-        let mut cand_dist: HashMap<String, usize> = HashMap::new();
+        let mut variants = HashSet::new();
+        Self::delete_variants(&w, MAX_EDIT_DISTANCE, &mut variants);
 
-        // original
-        if self.words.contains_key(&w) {
-            cand_freq.insert(w.clone(), orig_freq);
-            cand_dist.insert(w.clone(), 0);
-        }
-
-        let deletes = Self::delete_variants(&w, MAX_EDIT_DISTANCE);
-        for d in &deletes {
-            if let Some(list) = self.deletes.get(d) {
-                for cand in list {
+        // Highest frequency wins; ties go to the smaller edit distance.
+        let mut best: Option<(u64, usize, &str)> = None;
+        let mut seen: HashSet<u32> = HashSet::new();
+        for key in variants {
+            if let Some(indices) = self.deletes.get(&key) {
+                for &idx in indices {
+                    if !seen.insert(idx) {
+                        continue;
+                    }
+                    let cand = self.word_list.get(idx as usize)?;
+                    if cand == &w {
+                        continue;
+                    }
+                    let freq = self.words.get(cand).copied().unwrap_or(0);
+                    // A less frequent candidate can never beat the original.
+                    if freq <= orig_freq {
+                        continue;
+                    }
                     let dist = edit_distance(&w, cand);
-                    if dist <= MAX_EDIT_DISTANCE {
-                        let freq = self.words.get(cand).copied().unwrap_or(0);
-                        let better = match cand_freq.get(cand) {
-                            Some(&f) => freq > f,
-                            None => true,
-                        };
-                        if better {
-                            cand_freq.insert(cand.clone(), freq);
-                            cand_dist.insert(cand.clone(), dist);
-                        }
+                    if dist > MAX_EDIT_DISTANCE {
+                        continue;
+                    }
+                    let better = match best {
+                        None => true,
+                        Some((bf, bd, _)) => freq > bf || (freq == bf && dist < bd),
+                    };
+                    if better {
+                        best = Some((freq, dist, cand));
                     }
                 }
             }
         }
 
-        let mut best: Option<(String, u64, usize)> = None;
-        for (cand, freq) in &cand_freq {
-            if cand == &w {
-                continue;
-            }
-            let dist = cand_dist.get(cand).copied().unwrap_or(MAX_EDIT_DISTANCE + 1);
-            if dist == 0 {
-                continue;
-            }
-            if *freq <= orig_freq {
-                continue;
-            }
-            match &best {
-                None => best = Some((cand.clone(), *freq, dist)),
-                Some((_, bf, bd)) => {
-                    if *freq > *bf || (*freq == *bf && dist < *bd) {
-                        best = Some((cand.clone(), *freq, dist));
-                    }
-                }
-            }
-        }
-
-        best.map(|(c, _, _)| c)
+        best.map(|(_, _, cand)| cand.to_string())
     }
 }
 
@@ -336,12 +367,12 @@ fn correct_word(symspell: &SymSpell, word: &str) -> String {
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_lang_engine {
-    ($name:ident, $direct_commit:expr, $dict:expr, $dict_name:expr) => {
-        #[derive(Debug, Default)]
+    ($name:ident, $direct_commit:expr, $symspell:expr, $dict_name:expr) => {
+        #[derive(Debug)]
         pub struct $name {
             pub state: EngineState,
             pub preedit: String,
-            pub symspell: SymSpell,
+            pub symspell: &'static SymSpell,
             pub direct_mode: bool,
         }
 
@@ -486,11 +517,10 @@ macro_rules! impl_lang_engine {
 
         impl $name {
             pub fn new() -> Self {
-                let symspell = load_builtin($dict);
                 Self {
                     state: EngineState::Idle,
                     preedit: String::new(),
-                    symspell,
+                    symspell: $symspell,
                     direct_mode: false,
                 }
             }
@@ -498,11 +528,17 @@ macro_rules! impl_lang_engine {
                 self.symspell.words.len()
             }
         }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
     };
 }
 
-impl_lang_engine!(EnglishEngine, false, EN_DICT, "EN");
-impl_lang_engine!(RussianEngine, true, RU_DICT, "RU");
+impl_lang_engine!(EnglishEngine, false, en_symspell(), "EN");
+impl_lang_engine!(RussianEngine, true, ru_symspell(), "RU");
 
 // ---------------------------------------------------------------------------
 // JP engine (placeholder)
@@ -586,8 +622,8 @@ impl JapaneseEngine {
 }
 
 pub fn log_dictionary_sizes() {
-    info!("loaded {} EN dictionary words", load_builtin(EN_DICT).words.len());
-    info!("loaded {} RU dictionary words", load_builtin(RU_DICT).words.len());
+    info!("loaded {} EN dictionary words", en_symspell().words.len());
+    info!("loaded {} RU dictionary words", ru_symspell().words.len());
 }
 
 pub fn make_engine(lang: Language) -> Box<dyn InputEngine> {
@@ -675,27 +711,19 @@ mod tests {
 
     #[test]
     fn short_word_not_corrected() {
-        let mut e = EnglishEngine::new();
-        e.symspell.add_word("the", 100);
-        e.handle_key(ev(true, "t"));
-        e.handle_key(ev(true, "eh"));
-        let a = e.handle_key(ev(true, " "));
-        if let EngineAction::Commit(s) = a {
-            // "teh" length 3, could correct to "the"
-            assert!(s.starts_with("the") || s.starts_with("teh"));
-        }
+        // Two-letter words must never be corrected, even if a frequent
+        // candidate exists in the built-in dictionary.
+        let mut s = SymSpell::new();
+        s.add_word("the", 100);
+        assert_eq!(correct_word(&s, "eh"), "eh");
     }
 
     #[test]
     fn digit_word_not_corrected() {
-        let mut e = EnglishEngine::new();
-        e.symspell.add_word("abc", 100);
-        e.handle_key(ev(true, "a"));
-        e.handle_key(ev(true, "1"));
-        let a = e.handle_key(ev(true, " "));
-        if let EngineAction::Commit(s) = a {
-            assert!(s.contains("a1"));
-        }
+        let mut s = SymSpell::new();
+        s.add_word("abc", 100);
+        assert_eq!(correct_word(&s, "a1"), "a1");
+        assert_eq!(correct_word(&s, "ab1c"), "ab1c");
     }
 
     #[test]
@@ -738,8 +766,42 @@ mod tests {
 
     #[test]
     fn dictionaries_loaded() {
-        assert!(EnglishEngine::new().dict_len() > 50);
-        assert!(RussianEngine::new().dict_len() > 50);
+        // FrequencyWords 50k lists are embedded verbatim (no duplicates).
+        assert_eq!(EnglishEngine::new().dict_len(), 50_000);
+        assert_eq!(RussianEngine::new().dict_len(), 50_000);
+    }
+
+    #[test]
+    fn non_direct_en_and_ru_buffer_letters_in_preedit() {
+        let mut engines: Vec<Box<dyn InputEngine>> =
+            vec![Box::new(EnglishEngine::new()), Box::new(RussianEngine::new())];
+        for engine in &mut engines {
+            engine.set_direct_mode(false);
+            let action = engine.handle_key(ev(true, "a"));
+            match action {
+                EngineAction::SetPreedit {
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                } => {
+                    assert_eq!(text, "a");
+                    assert_eq!(cursor_begin, 1);
+                    assert_eq!(cursor_end, 1);
+                }
+                other => panic!("expected SetPreedit, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn direct_en_forwards_but_direct_ru_commits() {
+        let mut en = EnglishEngine::new();
+        en.set_direct_mode(true);
+        assert_eq!(en.handle_key(ev(true, "j")), EngineAction::Forward);
+
+        let mut ru = RussianEngine::new();
+        ru.set_direct_mode(true);
+        assert_eq!(ru.handle_key(ev(true, "ф")), EngineAction::Commit("ф".into()));
     }
 
     #[test]

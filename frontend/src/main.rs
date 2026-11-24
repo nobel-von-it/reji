@@ -1,5 +1,6 @@
 use anyhow::Result;
 use calloop::EventLoop;
+use serde::Deserialize;
 use calloop_wayland_source::WaylandSource;
 use reji_engines::{InputEngine, Language};
 use std::io::{Read, Write};
@@ -42,6 +43,128 @@ enum RepeatMsg {
     Stop,
 }
 
+// Niri event stream (niri-ipc 26.x). Window ids are u64 and app_id is
+// optional: bracketless app windows legitimately report `null`.
+#[derive(Debug, Deserialize)]
+struct NiriWindow {
+    id: u64,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    is_focused: bool,
+}
+
+/// `Option` fields default to `None` when missing; Niri always sends `id`,
+/// so require the key to be present (missing `id` is a parse error).
+fn required_option_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("window id must be u64 or null")),
+        _ => Err(serde::de::Error::custom("window id must be u64 or null")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+enum NiriEvent {
+    WindowsChanged { windows: Vec<NiriWindow> },
+    WindowOpenedOrChanged { window: NiriWindow },
+    WindowClosed { id: u64 },
+    // The field is `id`, not `window_id`. None means no window has focus.
+    WindowFocusChanged {
+        #[serde(deserialize_with = "required_option_u64")]
+        id: Option<u64>,
+    },
+    Other,
+}
+
+/// Parse a Niri event line. Unknown variants are valid JSON and are ignored;
+/// malformed known variants are returned as errors so the caller can log them.
+fn parse_niri_event(line: &str) -> Result<NiriEvent, String> {
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    let name = value
+        .as_object()
+        .and_then(|obj| obj.keys().next().cloned())
+        .ok_or_else(|| "event is not a JSON object".to_string())?;
+    if matches!(
+        name.as_str(),
+        "WindowsChanged" | "WindowOpenedOrChanged" | "WindowClosed" | "WindowFocusChanged"
+    ) {
+        // The event carries only `id`; app_id is resolved from the local map.
+        serde_json::from_value(value).map_err(|e| format!("{name}: {e}"))
+    } else {
+        Ok(NiriEvent::Other)
+    }
+}
+
+const DIRECT_APPS: [&str; 5] = ["alacritty", "kitty", "foot", "wezterm", "ghostty"];
+
+fn is_direct_app(app_id: Option<&str>) -> bool {
+    app_id.is_some_and(|app| {
+        let lower = app.to_ascii_lowercase();
+        DIRECT_APPS.iter().any(|name| lower.contains(name))
+    })
+}
+
+/// Content purposes that must bypass the engine (password/pin/terminal).
+/// `normal` (0) must go through preedit in both EN and RU.
+fn direct_from_purpose(purpose: u32) -> bool {
+    matches!(purpose, 8 | 9 | 13)
+}
+
+fn compute_direct_mode(ipc_direct: bool, purpose: u32) -> bool {
+    ipc_direct || direct_from_purpose(purpose)
+}
+
+fn focused_app_id(
+    windows: &std::collections::HashMap<u64, Option<String>>,
+    focused: Option<u64>,
+) -> Option<String> {
+    focused.and_then(|id| windows.get(&id).cloned()).flatten()
+}
+
+/// Apply one Niri event to local state and return the resolved focused app_id.
+/// `WindowFocusChanged` carries only an id: the app_id always comes from `windows`.
+fn apply_niri_event(
+    event: NiriEvent,
+    windows: &mut std::collections::HashMap<u64, Option<String>>,
+    focused: &mut Option<u64>,
+) -> Option<String> {
+    match event {
+        NiriEvent::WindowsChanged { windows: list } => {
+            windows.clear();
+            for window in list {
+                if window.is_focused {
+                    *focused = Some(window.id);
+                }
+                windows.insert(window.id, window.app_id);
+            }
+        }
+        NiriEvent::WindowOpenedOrChanged { window } => {
+            if window.is_focused {
+                *focused = Some(window.id);
+            }
+            windows.insert(window.id, window.app_id);
+        }
+        NiriEvent::WindowClosed { id } => {
+            windows.remove(&id);
+            if *focused == Some(id) {
+                *focused = None;
+            }
+        }
+        NiriEvent::WindowFocusChanged { id } => {
+            *focused = id;
+        }
+        NiriEvent::Other => {}
+    }
+    focused_app_id(windows, *focused)
+}
+
 struct App {
     seat: Option<WlSeat>,
     input_method_manager: Option<ZwpInputMethodManagerV2>,
@@ -66,7 +189,7 @@ struct App {
     group: u32,
     pressed_virtual_keys: std::collections::HashSet<u32>,
     is_direct_mode: Arc<AtomicBool>,
-    content_direct: bool,
+    content_purpose: u32,
     prev_direct: bool,
 
     repeat_rate: u32,
@@ -109,7 +232,7 @@ impl App {
             group: 0,
             pressed_virtual_keys: std::collections::HashSet::new(),
             is_direct_mode,
-            content_direct: false,
+            content_purpose: 0,
             prev_direct: false,
             repeat_rate: 25,
             repeat_delay: 400,
@@ -122,6 +245,12 @@ impl App {
 
     pub fn switch_language(&mut self) {
         self.bump_repeat();
+        // Clear the visible preedit synchronously in the IPC callback; a new
+        // engine alone would leave stale text on screen until the next key.
+        if let Some(im) = &self.input_method {
+            im.set_preedit_string(String::new(), 0, 0);
+            im.commit(self.serial);
+        }
         self.lang = self.lang.next();
         self.engine = reji_engines::make_engine(self.lang);
         info!("switched language to {}", self.lang.as_str());
@@ -341,7 +470,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 }
                 state.pressed_virtual_keys.clear();
                 state.stop_repeat();
-                state.content_direct = false;
+                state.content_purpose = 0;
                 state.prev_direct = false;
                 state.engine.set_direct_mode(state.is_direct_mode.load(Ordering::Relaxed));
                 if let Some(grab) = state.keyboard_grab.take() {
@@ -356,9 +485,8 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             Event::TextChangeCause { .. } => {}
             Event::ContentType { hint: _, purpose } => {
                 let p: u32 = purpose.into();
-                // password=7? terminal=13? We compare by raw value names unknown; handle below.
-                state.content_direct = p == 8 || p == 9 || p == 13;
-                info!("content type purpose raw={}", p);
+                state.content_purpose = p;
+                info!("content type purpose raw={} direct={}", p, direct_from_purpose(p));
             }
             Event::Unavailable => {
                 warn!("input method unavailable");
@@ -453,8 +581,19 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     }
                 }
 
-                // Determine direct mode.
-                let direct = state.is_direct_mode.load(Ordering::Relaxed) || state.content_direct;
+                // Direct mode comes from the focused Niri app (terminals) or
+                // from sensitive/terminal content. Browser normal text (0)
+                // always stays in the preedit path for both EN and RU.
+                let ipc_direct = state.is_direct_mode.load(Ordering::Relaxed);
+                let direct = compute_direct_mode(ipc_direct, state.content_purpose);
+                if direct != state.prev_direct {
+                    info!(
+                        "input path: {} (niri_direct={}, purpose={})",
+                        if direct { "direct" } else { "preedit" },
+                        ipc_direct,
+                        state.content_purpose
+                    );
+                }
                 if direct && !state.prev_direct {
                     // Flush uncommitted preedit.
                     let fa = state.engine.flush_preedit();
@@ -603,74 +742,70 @@ fn main() -> Result<()> {
     // Niri IPC thread: track focused app_id for direct mode.
     let is_direct_mode = Arc::new(AtomicBool::new(false));
     let is_direct_clone = is_direct_mode.clone();
+    info!("Niri IPC: starting event stream thread");
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
         let socket_path = std::env::var("NIRI_SOCKET").unwrap_or_default();
         if socket_path.is_empty() {
+            warn!("Niri IPC: NIRI_SOCKET is not set, direct mode stays disabled");
             return;
         }
+        info!("Niri IPC: connecting to {}", socket_path);
         let stream = match UnixStream::connect(&socket_path) {
-            Ok(s) => s,
-            Err(_) => return,
+            Ok(s) => {
+                info!("Niri IPC: connected to {}", socket_path);
+                s
+            }
+            Err(e) => {
+                warn!("Niri IPC: failed to connect to {}: {}", socket_path, e);
+                return;
+            }
         };
-        let mut writer = stream.try_clone().ok();
-        if let Some(w) = &mut writer {
-            let _ = w.write_all(b"{\"EventStream\":null}\n");
+        match stream.try_clone() {
+            Ok(mut writer) => match writer.write_all(b"{\"EventStream\":null}\n") {
+                Ok(()) => info!("Niri IPC: subscribed to EventStream"),
+                Err(e) => warn!("Niri IPC: EventStream request failed: {}", e),
+            },
+            Err(e) => warn!("Niri IPC: failed to clone socket for writing: {}", e),
         }
+
         let reader = BufReader::new(stream);
-        let direct_apps = ["alacritty", "kitty", "foot", "wezterm", "ghostty"];
-        let mut windows: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-        let mut focused: Option<i64> = None;
+        let mut windows: std::collections::HashMap<u64, Option<String>> =
+            std::collections::HashMap::new();
+        let mut focused: Option<u64> = None;
+        let mut current_app_id: Option<Option<String>> = None;
+        let mut current_direct = false;
+
         for line in reader.lines() {
             let line = match line {
                 Ok(l) => l,
-                Err(_) => break,
+                Err(e) => {
+                    warn!("Niri IPC: read error: {}", e);
+                    break;
+                }
             };
-            let v: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
+            let event = match parse_niri_event(&line) {
+                Ok(event) => event,
+                Err(e) => {
+                    let preview: String = line.chars().take(200).collect();
+                    warn!("Niri IPC: JSON parse error: {}; line: {}", e, preview);
+                    continue;
+                }
             };
-            if let Some(wc) = v.get("WindowsChanged") {
-                windows.clear();
-                if let Some(arr) = wc.get("windows").and_then(|x| x.as_array()) {
-                    for w in arr {
-                        if let (Some(id), Some(app)) = (w.get("id").and_then(|x| x.as_i64()), w.get("app_id").and_then(|x| x.as_str())) {
-                            windows.insert(id, app.to_string());
-                            if w.get("is_focused").and_then(|x| x.as_bool()).unwrap_or(false) {
-                                focused = Some(id);
-                            }
-                        }
-                    }
-                }
+            let app_id = apply_niri_event(event, &mut windows, &mut focused);
+
+            if current_app_id.as_ref() != Some(&app_id) {
+                info!("Niri IPC: app_id {:?} -> {:?}", current_app_id, app_id);
+                current_app_id = Some(app_id.clone());
             }
-            if let Some(woc) = v.get("WindowOpenedOrChanged") {
-                if let Some(w) = woc.get("window") {
-                    if let (Some(id), Some(app)) = (w.get("id").and_then(|x| x.as_i64()), w.get("app_id").and_then(|x| x.as_str())) {
-                        windows.insert(id, app.to_string());
-                        if w.get("is_focused").and_then(|x| x.as_bool()).unwrap_or(false) {
-                            focused = Some(id);
-                        }
-                    }
-                }
+            let direct = is_direct_app(app_id.as_deref());
+            if direct != current_direct {
+                info!("Niri IPC: is_direct_mode {} -> {}", current_direct, direct);
+                current_direct = direct;
+                is_direct_clone.store(direct, Ordering::Relaxed);
             }
-            if let Some(wc) = v.get("WindowClosed") {
-                if let Some(id) = wc.get("id").and_then(|x| x.as_i64()) {
-                    windows.remove(&id);
-                    if focused == Some(id) {
-                        focused = None;
-                    }
-                }
-            }
-            if let Some(wfc) = v.get("WindowFocusChanged") {
-                if let Some(id) = wfc.get("window_id").and_then(|x| x.as_i64()) {
-                    focused = Some(id);
-                }
-            }
-            // update direct flag
-            let app_id = focused.and_then(|id| windows.get(&id)).cloned().unwrap_or_default();
-            let direct = direct_apps.iter().any(|a| app_id.to_lowercase().contains(a));
-            is_direct_clone.store(direct, Ordering::Relaxed);
         }
+        warn!("Niri IPC: event stream ended");
     });
 
     let (repeat_tx, repeat_channel) = channel::channel::<RepeatMsg>();
@@ -812,4 +947,99 @@ fn main() -> Result<()> {
 
     let _ = std::fs::remove_file(&sp);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(json: &str) -> NiriEvent {
+        parse_niri_event(json).expect("valid Niri event")
+    }
+
+    #[test]
+    fn focus_changed_resolves_app_id_from_window_map() {
+        let mut windows = std::collections::HashMap::new();
+        windows.insert(42, Some("Alacritty".to_string()));
+        windows.insert(7, Some("org.chromium.Chromium".to_string()));
+        let mut focused = None;
+
+        // The event itself has no app_id; it must come from the map.
+        let app = apply_niri_event(
+            event(r#"{"WindowFocusChanged":{"id":7}}"#),
+            &mut windows,
+            &mut focused,
+        );
+        assert_eq!(focused, Some(7));
+        assert_eq!(app.as_deref(), Some("org.chromium.Chromium"));
+        assert!(!is_direct_app(app.as_deref()));
+
+        let app = apply_niri_event(
+            event(r#"{"WindowFocusChanged":{"id":42}}"#),
+            &mut windows,
+            &mut focused,
+        );
+        assert_eq!(app.as_deref(), Some("Alacritty"));
+        assert!(is_direct_app(app.as_deref()));
+    }
+
+    #[test]
+    fn null_app_id_and_unfocus_are_handled() {
+        let mut windows = std::collections::HashMap::new();
+        windows.insert(3, None);
+        let mut focused = Some(3);
+        let app = apply_niri_event(
+            event(r#"{"WindowFocusChanged":{"id":3}}"#),
+            &mut windows,
+            &mut focused,
+        );
+        assert_eq!(app, None);
+        assert!(!is_direct_app(app.as_deref()));
+
+        let app = apply_niri_event(
+            event(r#"{"WindowFocusChanged":{"id":null}}"#),
+            &mut windows,
+            &mut focused,
+        );
+        assert_eq!(focused, None);
+        assert_eq!(app, None);
+    }
+
+    #[test]
+    fn unknown_niri_events_do_not_break_the_stream() {
+        let mut windows = std::collections::HashMap::new();
+        windows.insert(1, Some("foot".to_string()));
+        let mut focused = None;
+        let app = apply_niri_event(
+            event(r#"{"WorkspacesChanged":{"workspaces":[]}}"#),
+            &mut windows,
+            &mut focused,
+        );
+        assert_eq!(app, None);
+        assert!(windows.contains_key(&1));
+    }
+
+    #[test]
+    fn malformed_known_event_is_reported() {
+        // Old code looked for `window_id`; a malformed focus event must be
+        // surfaced as a parse error instead of silently changing nothing.
+        let err = parse_niri_event(r#"{"WindowFocusChanged":{"window_id":7}}"#)
+            .expect_err("malformed event must fail");
+        assert!(err.contains("WindowFocusChanged"));
+    }
+
+    #[test]
+    fn normal_content_never_forces_direct_mode() {
+        assert!(!direct_from_purpose(0)); // normal (browser)
+        assert!(!direct_from_purpose(1)); // alpha
+        assert!(direct_from_purpose(8)); // password
+        assert!(direct_from_purpose(9)); // pin
+        assert!(direct_from_purpose(13)); // terminal
+
+        // Browser: raw=0 with no terminal app -> preedit for EN and RU.
+        assert!(!compute_direct_mode(false, 0));
+        // Terminal app or terminal purpose -> direct.
+        assert!(compute_direct_mode(true, 0));
+        assert!(compute_direct_mode(false, 13));
+    }
 }
