@@ -1,5 +1,11 @@
 use anyhow::Result;
+use calloop::EventLoop;
+use calloop_wayland_source::WaylandSource;
+use reji_engines::{InputEngine, Language};
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use wayland_client::globals::registry_queue_init;
@@ -14,6 +20,8 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
+use xkbcommon::xkb::{self, Context, Keymap, State as XkbState};
+
 struct App {
     seat: Option<WlSeat>,
     input_method_manager: Option<ZwpInputMethodManagerV2>,
@@ -23,11 +31,34 @@ struct App {
     vk: Option<ZwpVirtualKeyboardV1>,
     serial: u32,
     running: bool,
+
+    #[allow(dead_code)]
+    xkb_context: Context,
+    en_xkb: XkbState,
+    ru_xkb: XkbState,
+
+    lang: Language,
+    engine: Box<dyn InputEngine>,
+
+    mods_depressed: u32,
+    mods_latched: u32,
+    mods_locked: u32,
+    group: u32,
 }
 
 impl App {
-    fn new() -> Self {
-        Self {
+    fn new() -> Result<Self> {
+        let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
+        let en_km =
+            Keymap::new_from_names(&ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+                .ok_or_else(|| anyhow::anyhow!("failed to compile us keymap"))?;
+        let ru_km =
+            Keymap::new_from_names(&ctx, "", "", "ru", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+                .ok_or_else(|| anyhow::anyhow!("failed to compile ru keymap"))?;
+        let en_state = XkbState::new(&en_km);
+        let ru_state = XkbState::new(&ru_km);
+
+        Ok(Self {
             seat: None,
             input_method_manager: None,
             input_method: None,
@@ -36,11 +67,26 @@ impl App {
             vk: None,
             serial: 0,
             running: true,
-        }
+            xkb_context: ctx,
+            en_xkb: en_state,
+            ru_xkb: ru_state,
+            lang: Language::En,
+            engine: reji_engines::make_engine(Language::En),
+            mods_depressed: 0,
+            mods_latched: 0,
+            mods_locked: 0,
+            group: 0,
+        })
+    }
+
+    pub fn switch_language(&mut self) {
+        self.lang = self.lang.next();
+        self.engine = reji_engines::make_engine(self.lang);
+        info!("switched language to {}", self.lang.as_str());
     }
 }
 
-// WlRegistry dispatch (registry_queue_init requires this; actual handling is done by RegistryState)
+// WlRegistry dispatch (no-op)
 impl
     Dispatch<
         wayland_client::protocol::wl_registry::WlRegistry,
@@ -117,19 +163,18 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
         proxy: &ZwpInputMethodV2,
         event: <ZwpInputMethodV2 as wayland_client::Proxy>::Event,
         _udata: &(),
-        conn: &Connection,
+        _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event;
         match event {
             Event::Activate => {
-                info!("input method activate");
-                // grab keyboard
+                info!("input method activate (lang={})", state.lang.as_str());
+                state.engine.reset();
                 if state.keyboard_grab.is_none() {
                     let grab = proxy.grab_keyboard(qh, ());
                     state.keyboard_grab = Some(grab);
                 }
-                // create virtual keyboard if needed
                 if state.vk.is_none() {
                     if let (Some(mgr), Some(seat)) = (&state.vk_manager, &state.seat) {
                         let vk = mgr.create_virtual_keyboard(seat, qh, ());
@@ -139,15 +184,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             }
             Event::Deactivate => {
                 info!("input method deactivate");
-                // release grab
                 if let Some(grab) = state.keyboard_grab.take() {
                     grab.release();
                 }
             }
             Event::Done => {
-                // increment serial
                 state.serial = state.serial.wrapping_add(1);
-                // commit with current serial? only when needed; keep latest
                 debug!("done serial={}", state.serial);
             }
             Event::SurroundingText { .. } => {}
@@ -159,7 +201,6 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             }
             _ => {}
         }
-        let _ = (conn,);
     }
 }
 
@@ -189,9 +230,84 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 state: key_state,
             } => {
                 let st: u32 = key_state.into();
-                debug!("grab key key={} state={} time={}", key, st, time);
-                if let Some(vk) = &state.vk {
-                    vk.key(time, key, st);
+                let pressed = st == 1;
+
+                let mods_active = state.mods_depressed | state.mods_latched | state.mods_locked;
+                let ctrl = mods_active & 4 != 0;
+                let alt = mods_active & 8 != 0;
+                let superk = mods_active & 64 != 0;
+
+                // Modifier bypass: forward directly in latin/physical mapping.
+                if ctrl || alt || superk {
+                    let st: u32 = key_state.into();
+                    if let Some(vk) = &state.vk {
+                        vk.key(time, key, st);
+                    }
+                    return;
+                }
+
+                let xkb_keycode = key + 8;
+
+                let utf8 = match state.lang {
+                    Language::En => state.en_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
+                    Language::Ru => state.ru_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
+                    Language::Jp => state.en_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
+                };
+
+                let kd = if pressed {
+                    xkb::KeyDirection::Down
+                } else {
+                    xkb::KeyDirection::Up
+                };
+                match state.lang {
+                    Language::En => {
+                        state.en_xkb.update_key(xkb::Keycode::new(xkb_keycode), kd);
+                    }
+                    Language::Ru => {
+                        state.ru_xkb.update_key(xkb::Keycode::new(xkb_keycode), kd);
+                    }
+                    Language::Jp => {
+                        state.en_xkb.update_key(xkb::Keycode::new(xkb_keycode), kd);
+                    }
+                }
+
+                let ev = reji_engines::KeyEvent {
+                    pressed,
+                    keycode: key,
+                    keysym: 0,
+                    utf8: utf8.clone(),
+                    modifiers: reji_engines::Modifiers {
+                        ctrl,
+                        alt,
+                        super_key: superk,
+                        shift: mods_active & 1 != 0,
+                    },
+                };
+                let action = state.engine.handle_key(ev);
+                match action {
+                    reji_engines::EngineAction::Commit(s) => {
+                        if let Some(im) = &state.input_method {
+                            im.commit_string(s);
+                            im.commit(state.serial);
+                        }
+                    }
+                    reji_engines::EngineAction::SetPreedit {
+                        text,
+                        cursor_begin,
+                        cursor_end,
+                    } => {
+                        if let Some(im) = &state.input_method {
+                            im.set_preedit_string(text, cursor_begin, cursor_end);
+                            im.commit(state.serial);
+                        }
+                    }
+                    reji_engines::EngineAction::Forward => {
+                        let st: u32 = key_state.into();
+                        if let Some(vk) = &state.vk {
+                            vk.key(time, key, st);
+                        }
+                    }
+                    reji_engines::EngineAction::Consume => {}
                 }
             }
             GrabEvent::Modifiers {
@@ -201,12 +317,21 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 mods_locked,
                 group,
             } => {
+                state.mods_depressed = mods_depressed;
+                state.mods_latched = mods_latched;
+                state.mods_locked = mods_locked;
+                state.group = group;
+                state
+                    .en_xkb
+                    .update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, 0);
+                state
+                    .ru_xkb
+                    .update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, 0);
                 if let Some(vk) = &state.vk {
                     vk.modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
             }
             GrabEvent::RepeatInfo { rate, delay } => {
-                // virtual keyboard has no repeat_info request; ignore
                 let _ = (rate, delay);
             }
             _ => {}
@@ -214,18 +339,56 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
     }
 }
 
+fn socket_path() -> std::path::PathBuf {
+    let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    std::path::PathBuf::from(base).join("reji.sock")
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
+    let args: Vec<String> = std::env::args().collect();
+    let sp = socket_path();
+
+    if args.len() > 1 {
+        match args[1].as_str() {
+            "switch" => {
+                let mut stream = UnixStream::connect(&sp)?;
+                stream.write_all(b"switch\n")?;
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                print!("{}", String::from_utf8_lossy(&buf[..n]));
+                return Ok(());
+            }
+            "status" => {
+                let mut stream = UnixStream::connect(&sp)?;
+                stream.write_all(b"status\n")?;
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                print!("{}", String::from_utf8_lossy(&buf[..n]));
+                return Ok(());
+            }
+            other => {
+                eprintln!("unknown command: {other}");
+                return Ok(());
+            }
+        }
+    }
+
+    // daemon mode
+    let _ = std::fs::remove_file(&sp);
+    let listener = UnixListener::bind(&sp)?;
+    listener.set_nonblocking(true)?;
+
     let conn =
         Connection::connect_to_env().map_err(|e| anyhow::anyhow!("connect to wayland: {e}"))?;
-    let (globals, mut event_queue) =
+    let (globals, event_queue) =
         registry_queue_init(&conn).map_err(|e| anyhow::anyhow!("registry: {e}"))?;
     let qh = event_queue.handle();
 
-    let mut app = App::new();
+    let mut app = App::new()?;
 
     // bind managers
     if let Ok(m) = globals.bind::<ZwpInputMethodManagerV2, _, _>(&qh, 1..=1, ()) {
@@ -256,14 +419,68 @@ fn main() -> Result<()> {
         app.input_method = Some(im);
     }
 
-    info!("reji daemon started");
+    info!("reji daemon started (socket {})", sp.display());
+
+    let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
+    let handle = event_loop.handle();
+
+    let wayland_source = WaylandSource::new(conn, event_queue);
+    wayland_source
+        .insert(handle.clone())
+        .map_err(|e| anyhow::anyhow!("insert wayland source: {e}"))?;
+
+    let socket_source =
+        calloop::generic::Generic::new(listener, calloop::Interest::READ, calloop::Mode::Level);
+    handle
+        .insert_source(socket_source, |_, listener, app| {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 256];
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.contains(&b'\n') {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let cmd = String::from_utf8_lossy(&buf);
+                        let cmd = cmd.trim();
+                        if cmd == "switch" {
+                            app.switch_language();
+                            let _ = stream.write_all(b"ok\n");
+                        } else if cmd == "status" {
+                            let _ = write!(stream, "{}\n", app.lang.as_str());
+                        } else {
+                            let _ = stream.write_all(b"unknown\n");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        warn!("accept error: {e}");
+                        break;
+                    }
+                }
+            }
+            Ok(calloop::PostAction::Continue)
+        })
+        .map_err(|e| anyhow::anyhow!("insert socket source: {e}"))?;
 
     while app.running {
-        if let Err(e) = event_queue.blocking_dispatch(&mut app) {
-            warn!("dispatch error: {:#}", e);
+        if let Err(e) = event_loop.dispatch(None, &mut app) {
+            warn!("event loop error: {:#}", e);
             break;
         }
     }
 
+    let _ = std::fs::remove_file(&sp);
     Ok(())
 }

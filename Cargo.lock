@@ -277,6 +277,8 @@ name = "reji-frontend"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "calloop",
+ "calloop-wayland-source",
  "libc",
  "reji-engines",
  "reji-ui",
@@ -286,6 +288,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
+ "xkbcommon",
 ]
 
 [[package]]
