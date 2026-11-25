@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::time::Duration;
 use calloop::channel::{self, Event as ChannelEvent, Sender};
 use calloop::timer::{TimeoutAction, Timer};
@@ -165,6 +166,64 @@ fn apply_niri_event(
     focused_app_id(windows, *focused)
 }
 
+fn user_dict_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".local/share/reji/user_dict.txt"))
+}
+
+/// Load the words the user explicitly kept (Esc / Shift+Space) at startup.
+fn load_user_dictionary() {
+    let Some(path) = user_dict_path() else {
+        warn!("HOME is not set; user dictionary is disabled");
+        return;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let n = reji_engines::load_user_dictionary(&text);
+            info!("loaded {} user dictionary words from {}", n, path.display());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("failed to read {}: {}", path.display(), e),
+    }
+}
+
+/// Persist a word the user committed without correction.
+fn remember_user_word(word: &str) {
+    let word = word.trim().to_lowercase();
+    if word.is_empty() {
+        return;
+    }
+    let Some(path) = user_dict_path() else {
+        warn!("HOME is not set; cannot remember word '{}'", word);
+        return;
+    };
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        if existing.lines().any(|line| line.trim() == word) {
+            return;
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            warn!("failed to create {}: {}", parent.display(), e);
+            return;
+        }
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            if let Err(e) = writeln!(file, "{}", word) {
+                warn!("failed to write {}: {}", path.display(), e);
+            } else {
+                info!("remembered word '{}' in {}", word, path.display());
+            }
+        }
+        Err(e) => warn!("failed to open {}: {}", path.display(), e),
+    }
+}
+
 struct App {
     seat: Option<WlSeat>,
     input_method_manager: Option<ZwpInputMethodManagerV2>,
@@ -283,6 +342,15 @@ impl App {
                     im.commit_string(s);
                     im.commit(self.serial);
                 }
+                false
+            }
+            reji_engines::EngineAction::CommitAndRemember(s) => {
+                if let Some(im) = &self.input_method {
+                    im.set_preedit_string(String::new(), 0, 0);
+                    im.commit_string(s.clone());
+                    im.commit(self.serial);
+                }
+                remember_user_word(&s);
                 false
             }
             reji_engines::EngineAction::CommitAndForward(s) => {
@@ -598,7 +666,9 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     // Flush uncommitted preedit.
                     let fa = state.engine.flush_preedit();
                     match fa {
-                        reji_engines::EngineAction::Commit(s) | reji_engines::EngineAction::CommitAndForward(s) => {
+                        reji_engines::EngineAction::Commit(s)
+                        | reji_engines::EngineAction::CommitAndRemember(s)
+                        | reji_engines::EngineAction::CommitAndForward(s) => {
                             if let Some(im) = &state.input_method {
                                 im.set_preedit_string(String::new(), 0, 0);
                                 im.commit_string(s);
@@ -840,6 +910,7 @@ fn main() -> Result<()> {
         app.input_method = Some(im);
     }
 
+    load_user_dictionary();
     reji_engines::log_dictionary_sizes();
     info!("reji daemon started (socket {})", sp.display());
 

@@ -3,7 +3,7 @@
 //! This crate has no Wayland dependencies.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tracing::info;
 
 /// State of the input engine finite state machine.
@@ -39,6 +39,9 @@ pub struct KeyEvent {
 pub enum EngineAction {
     /// Commit the given text directly.
     Commit(String),
+    /// Commit text written by the user (Esc / Shift+Space) and remember the
+    /// word so autocorrect will never replace it again.
+    CommitAndRemember(String),
     /// Commit text, then forward the originating key to the window.
     CommitAndForward(String),
     /// Update the preedit string (text, cursor_begin, cursor_end).
@@ -113,12 +116,18 @@ impl Language {
 // SymSpell (minimal)
 // ---------------------------------------------------------------------------
 
-const MAX_EDIT_DISTANCE: usize = 2;
+/// Distance 2 destroys Russian inflections, so only single edits are corrected.
+const MAX_EDIT_DISTANCE: usize = 1;
+/// Shorter words (including three-letter typos) are always left alone.
+const MIN_CORRECT_LEN: usize = 4;
 
 /// Built-in frequency dictionaries (word count per line), taken from
-/// hermitdave/FrequencyWords 2018: en_50k.txt and ru_50k.txt.
+/// hermitdave/FrequencyWords 2018.
 pub const EN_DICT: &str = include_str!("dicts/en.txt");
+/// Full Russian wordform list (ru_full.txt): used as the "known word" set.
 pub const RU_DICT: &str = include_str!("dicts/ru.txt");
+/// Top Russian forms (ru_50k.txt): used to build the SymSpell suggestion index.
+pub const RU_SUGGEST_DICT: &str = include_str!("dicts/ru_top.txt");
 
 fn load_builtin(dict: &str) -> SymSpell {
     let mut s = SymSpell::new();
@@ -135,6 +144,86 @@ fn load_builtin(dict: &str) -> SymSpell {
     s
 }
 
+/// Stable 64-bit FNV-1a. The full Russian list has >1.4M forms; storing only
+/// hashes keeps the "known word" set small while collisions stay negligible.
+fn word_hash(word: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in word.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn normalize_word(word: &str) -> String {
+    word.trim().to_lowercase()
+}
+
+static RU_KNOWN: OnceLock<HashSet<u64>> = OnceLock::new();
+
+fn ru_known_words() -> &'static HashSet<u64> {
+    RU_KNOWN.get_or_init(|| {
+        RU_DICT
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(|word| word_hash(&normalize_word(word)))
+            .collect()
+    })
+}
+
+// Words the user explicitly committed with Esc / Shift+Space are never fixed.
+static USER_WORDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn user_words() -> &'static Mutex<HashSet<String>> {
+    USER_WORDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Load `~/.local/share/reji/user_dict.txt` contents (one word per line).
+/// Returns the number of words added.
+pub fn load_user_dictionary(text: &str) -> usize {
+    let mut loaded = 0;
+    match user_words().lock() {
+        Ok(mut words) => {
+            for line in text.lines() {
+                let word = normalize_word(line);
+                if !word.is_empty() && words.insert(word) {
+                    loaded += 1;
+                }
+            }
+        }
+        Err(poisoned) => {
+            let mut words = poisoned.into_inner();
+            for line in text.lines() {
+                let word = normalize_word(line);
+                if !word.is_empty() && words.insert(word) {
+                    loaded += 1;
+                }
+            }
+        }
+    }
+    loaded
+}
+
+/// Add one user word to the in-memory dictionary. The frontend persists it.
+pub fn add_user_word(word: &str) -> bool {
+    let word = normalize_word(word);
+    if word.is_empty() {
+        return false;
+    }
+    match user_words().lock() {
+        Ok(mut words) => words.insert(word),
+        Err(poisoned) => poisoned.into_inner().insert(word),
+    }
+}
+
+fn is_user_word(word: &str) -> bool {
+    let word = normalize_word(word);
+    match user_words().lock() {
+        Ok(words) => words.contains(&word),
+        Err(poisoned) => poisoned.into_inner().contains(&word),
+    }
+}
+
 // Dictionaries are built once and shared by all engine instances. Loading 50k
 // words four times (two logs + two engines) would waste startup time and RAM.
 static EN_SYMSPELL: OnceLock<SymSpell> = OnceLock::new();
@@ -145,7 +234,7 @@ fn en_symspell() -> &'static SymSpell {
 }
 
 fn ru_symspell() -> &'static SymSpell {
-    RU_SYMSPELL.get_or_init(|| load_builtin(RU_DICT))
+    RU_SYMSPELL.get_or_init(|| load_builtin(RU_SUGGEST_DICT))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -193,15 +282,19 @@ impl SymSpell {
         }
     }
 
-    /// SymSpell deletion keys: remove at most `max` characters (never more),
-    /// keeping only lengths >= 1. Generating all subsets recursively would
-    /// explode the index and make loading a 50k dictionary take tens of seconds.
+    /// SymSpell deletion keys: remove at most `max` characters (never more).
+    /// The zero-deletion key (the word itself) is required to find insertions
+    /// when `max_edit_distance == 1`.
     fn delete_variants(word: &str, max: usize, result: &mut HashSet<String>) {
-        let chars: Vec<char> = word.chars().collect();
-        let n = chars.len();
-        if max == 0 || n == 0 {
+        if word.is_empty() {
             return;
         }
+        result.insert(word.to_string());
+        if max == 0 {
+            return;
+        }
+        let chars: Vec<char> = word.chars().collect();
+        let n = chars.len();
         for i in 0..n {
             let mut one = String::with_capacity(word.len());
             for (pos, c) in chars.iter().enumerate() {
@@ -341,9 +434,17 @@ fn adjust_case(original: &str, candidate: &str) -> String {
     candidate.to_lowercase()
 }
 
-fn correct_word(symspell: &SymSpell, word: &str) -> String {
-    let len = word.chars().count();
-    if len < 3 {
+fn correct_word(symspell: &SymSpell, word: &str, use_full_ru: bool) -> String {
+    let lower = word.to_lowercase();
+    // Known words (including user overrides) are never replaced by a more
+    // frequent neighbour.
+    if is_user_word(&lower)
+        || (use_full_ru && ru_known_words().contains(&word_hash(&lower)))
+        || symspell.words.contains_key(&lower)
+    {
+        return word.to_string();
+    }
+    if word.chars().count() < MIN_CORRECT_LEN {
         return word.to_string();
     }
     if has_digit(word) {
@@ -352,14 +453,16 @@ fn correct_word(symspell: &SymSpell, word: &str) -> String {
     if is_snake_or_camel(word) {
         return word.to_string();
     }
-    // If word is already known, keep it.
-    if symspell.words.contains_key(&word.to_lowercase()) {
-        return word.to_string();
-    }
     match symspell.lookup(word) {
         Some(cand) => adjust_case(word, &cand),
         None => word.to_string(),
     }
+}
+
+/// Russian printable input: punctuation, symbols (№) and digits must be
+/// committed from the RU keymap, never forwarded to the virtual keyboard.
+fn is_ru_finalizer(c: char) -> bool {
+    !c.is_alphanumeric() || c.is_ascii_digit()
 }
 
 // ---------------------------------------------------------------------------
@@ -367,7 +470,7 @@ fn correct_word(symspell: &SymSpell, word: &str) -> String {
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_lang_engine {
-    ($name:ident, $direct_commit:expr, $symspell:expr, $dict_name:expr) => {
+    ($name:ident, $direct_commit:expr, $ru_mode:expr, $symspell:expr, $dict_name:expr, $use_full_ru:expr) => {
         #[derive(Debug)]
         pub struct $name {
             pub state: EngineState,
@@ -452,19 +555,20 @@ macro_rules! impl_lang_engine {
                             return EngineAction::Forward;
                         }
                         "\x1b" => {
-                            // Esc: commit preedit without correction, then forward.
+                            // Esc: cancel correction, commit raw word and remember it.
                             if !self.preedit.is_empty() {
                                 let w = self.preedit.clone();
                                 self.preedit.clear();
                                 self.state = EngineState::Idle;
-                                return EngineAction::CommitAndForward(w);
+                                let _ = add_user_word(&w);
+                                return EngineAction::CommitAndRemember(w);
                             }
                             return EngineAction::Forward;
                         }
                         "\r" | "\n" => {
                             // Enter: correct + commit preedit, then forward Enter.
                             if !self.preedit.is_empty() {
-                                let corrected = correct_word(&self.symspell, &self.preedit);
+                                let corrected = correct_word(&self.symspell, &self.preedit, $use_full_ru);
                                 self.preedit.clear();
                                 self.state = EngineState::Idle;
                                 return EngineAction::CommitAndForward(corrected);
@@ -474,7 +578,7 @@ macro_rules! impl_lang_engine {
                         "\t" => {
                             // Tab: correct + commit preedit, then forward Tab.
                             if !self.preedit.is_empty() {
-                                let corrected = correct_word(&self.symspell, &self.preedit);
+                                let corrected = correct_word(&self.symspell, &self.preedit, $use_full_ru);
                                 self.preedit.clear();
                                 self.state = EngineState::Idle;
                                 return EngineAction::CommitAndForward(corrected);
@@ -489,14 +593,40 @@ macro_rules! impl_lang_engine {
                     return EngineAction::Forward;
                 }
 
-                let c = utf8.chars().next().unwrap();
+                let c = match utf8.chars().next() {
+                    Some(c) => c,
+                    None => return EngineAction::Forward,
+                };
 
-                // Separator: finalize word.
+                // Shift+Space: cancel correction and commit the raw word with
+                // a space in one step.
+                if c == ' ' && event.modifiers.shift && !self.preedit.is_empty() {
+                    let w = self.preedit.clone();
+                    self.preedit.clear();
+                    self.state = EngineState::Idle;
+                    let _ = add_user_word(&w);
+                    return EngineAction::CommitAndRemember(format!("{} ", w));
+                }
+
+                // Russian punctuation/symbols/digits are printable text from
+                // the RU keymap: commit them, never forward to virtual keyboard.
+                if $ru_mode && is_ru_finalizer(c) {
+                    if self.preedit.is_empty() {
+                        return EngineAction::Commit(utf8);
+                    }
+                    let corrected = correct_word(&self.symspell, &self.preedit, $use_full_ru);
+                    let out = format!("{}{}", corrected, utf8);
+                    self.preedit.clear();
+                    self.state = EngineState::Idle;
+                    return EngineAction::Commit(out);
+                }
+
+                // Separator: finalize word (EN keeps the previous behaviour).
                 if is_separator(c) {
                     if self.preedit.is_empty() {
                         return EngineAction::Forward;
                     }
-                    let corrected = correct_word(&self.symspell, &self.preedit);
+                    let corrected = correct_word(&self.symspell, &self.preedit, $use_full_ru);
                     let out = format!("{}{}", corrected, utf8);
                     self.preedit.clear();
                     self.state = EngineState::Idle;
@@ -525,6 +655,13 @@ macro_rules! impl_lang_engine {
                 }
             }
             pub fn dict_len(&self) -> usize {
+                if $use_full_ru {
+                    ru_known_words().len()
+                } else {
+                    self.symspell.words.len()
+                }
+            }
+            pub fn suggestion_dict_len(&self) -> usize {
                 self.symspell.words.len()
             }
         }
@@ -537,8 +674,8 @@ macro_rules! impl_lang_engine {
     };
 }
 
-impl_lang_engine!(EnglishEngine, false, en_symspell(), "EN");
-impl_lang_engine!(RussianEngine, true, ru_symspell(), "RU");
+impl_lang_engine!(EnglishEngine, false, false, en_symspell(), "EN", false);
+impl_lang_engine!(RussianEngine, true, true, ru_symspell(), "RU", true);
 
 // ---------------------------------------------------------------------------
 // JP engine (placeholder)
@@ -623,7 +760,12 @@ impl JapaneseEngine {
 
 pub fn log_dictionary_sizes() {
     info!("loaded {} EN dictionary words", en_symspell().words.len());
-    info!("loaded {} RU dictionary words", ru_symspell().words.len());
+    info!("loaded {} RU dictionary words", ru_known_words().len());
+    info!(
+        "loaded {} RU suggestion words (edit distance {})",
+        ru_symspell().words.len(),
+        MAX_EDIT_DISTANCE
+    );
 }
 
 pub fn make_engine(lang: Language) -> Box<dyn InputEngine> {
@@ -649,6 +791,16 @@ mod tests {
             keysym: 0,
             utf8: utf8.to_string(),
             modifiers: Modifiers::default(),
+        }
+    }
+
+    fn ev_shift(pressed: bool, utf8: &str) -> KeyEvent {
+        KeyEvent {
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            ..ev(pressed, utf8)
         }
     }
 
@@ -703,27 +855,51 @@ mod tests {
         e.handle_key(ev(true, "t"));
         e.handle_key(ev(true, "eh"));
         let a = e.handle_key(ev(true, "\x1b"));
-        assert!(matches!(a, EngineAction::CommitAndForward(_)));
-        if let EngineAction::CommitAndForward(s) = a {
+        assert!(matches!(a, EngineAction::CommitAndRemember(_)));
+        if let EngineAction::CommitAndRemember(s) = a {
             assert_eq!(s, "teh");
         }
+        assert!(is_user_word("teh"));
     }
 
     #[test]
     fn short_word_not_corrected() {
-        // Two-letter words must never be corrected, even if a frequent
-        // candidate exists in the built-in dictionary.
+        // Words shorter than four characters must never be corrected, even
+        // if a frequent candidate exists in the built-in dictionary.
         let mut s = SymSpell::new();
         s.add_word("the", 100);
-        assert_eq!(correct_word(&s, "eh"), "eh");
+        assert_eq!(correct_word(&s, "eh", false), "eh");
+        assert_eq!(correct_word(&s, "teh", false), "teh");
     }
 
     #[test]
     fn digit_word_not_corrected() {
         let mut s = SymSpell::new();
         s.add_word("abc", 100);
-        assert_eq!(correct_word(&s, "a1"), "a1");
-        assert_eq!(correct_word(&s, "ab1c"), "ab1c");
+        assert_eq!(correct_word(&s, "a1", false), "a1");
+        assert_eq!(correct_word(&s, "ab1c", false), "ab1c");
+    }
+
+    #[test]
+    fn known_word_is_never_replaced_by_a_more_frequent_neighbour() {
+        // "helo" is in the dictionary but far less frequent than "hello".
+        assert_eq!(correct_word(en_symspell(), "helo", false), "helo");
+    }
+
+    #[test]
+    fn distance_two_typo_is_not_corrected() {
+        // "heloo" (two edits from "hello") must survive with distance = 1.
+        assert_eq!(correct_word(en_symspell(), "heloo", false), "hello");
+        assert_eq!(correct_word(en_symspell(), "helooo", false), "helooo");
+    }
+
+    #[test]
+    fn user_dictionary_blocks_correction() {
+        let word = "zzzqwerty";
+        assert_eq!(correct_word(en_symspell(), word, false), word); // not a known typo
+        load_user_dictionary(&format!("{word}\n"));
+        assert!(is_user_word(word));
+        assert_eq!(correct_word(en_symspell(), word, false), word);
     }
 
     #[test]
@@ -739,12 +915,12 @@ mod tests {
     #[test]
     fn en_typo_corrected_on_space() {
         let mut e = EnglishEngine::new();
-        e.handle_key(ev(true, "t"));
-        e.handle_key(ev(true, "e"));
-        e.handle_key(ev(true, "h"));
+        for ch in "heloo".chars() {
+            e.handle_key(ev(true, &ch.to_string()));
+        }
         let a = e.handle_key(ev(true, " "));
         if let EngineAction::Commit(s) = a {
-            assert_eq!(s, "the ");
+            assert_eq!(s, "hello ");
         } else {
             panic!("expected commit");
         }
@@ -753,22 +929,23 @@ mod tests {
     #[test]
     fn en_esc_commits_raw() {
         let mut e = EnglishEngine::new();
-        e.handle_key(ev(true, "t"));
-        e.handle_key(ev(true, "e"));
-        e.handle_key(ev(true, "h"));
+        for ch in "teh".chars() {
+            e.handle_key(ev(true, &ch.to_string()));
+        }
         let a = e.handle_key(ev(true, "\x1b"));
-        if let EngineAction::CommitAndForward(s) = a {
+        if let EngineAction::CommitAndRemember(s) = a {
             assert_eq!(s, "teh");
         } else {
-            panic!("expected commit-and-forward");
+            panic!("expected commit-and-remember");
         }
     }
 
     #[test]
     fn dictionaries_loaded() {
-        // FrequencyWords 50k lists are embedded verbatim (no duplicates).
+        // EN: 50k; RU: full wordform list, with a separate 50k suggestion index.
         assert_eq!(EnglishEngine::new().dict_len(), 50_000);
-        assert_eq!(RussianEngine::new().dict_len(), 50_000);
+        assert_eq!(RussianEngine::new().dict_len(), 1_423_050);
+        assert_eq!(RussianEngine::new().suggestion_dict_len(), 50_000);
     }
 
     #[test]
@@ -802,6 +979,47 @@ mod tests {
         let mut ru = RussianEngine::new();
         ru.set_direct_mode(true);
         assert_eq!(ru.handle_key(ev(true, "ф")), EngineAction::Commit("ф".into()));
+    }
+
+    #[test]
+    fn ru_punctuation_and_digits_are_committed_not_forwarded() {
+        let mut ru = RussianEngine::new();
+        ru.set_direct_mode(false);
+
+        // Empty preedit: punctuation and digits are printable text from the
+        // RU keymap, so they must go through commit_string.
+        assert_eq!(ru.handle_key(ev(true, ",")), EngineAction::Commit(",".into()));
+        assert_eq!(ru.handle_key(ev(true, "№")), EngineAction::Commit("№".into()));
+        assert_eq!(ru.handle_key(ev(true, "7")), EngineAction::Commit("7".into()));
+
+        // With a word in preedit: corrected word + Russian punctuation.
+        for ch in "потомуу".chars() {
+            assert!(matches!(ru.handle_key(ev(true, &ch.to_string())), EngineAction::SetPreedit { .. }));
+        }
+        assert_eq!(
+            ru.handle_key(ev(true, ",")),
+            EngineAction::Commit("потому,".into())
+        );
+    }
+
+    #[test]
+    fn ru_full_wordforms_are_never_corrected() {
+        // "приветом" is a rare form present only in the full wordform list.
+        assert_eq!(correct_word(ru_symspell(), "приветом", true), "приветом");
+        // A typo absent from the full list still gets a distance-1 suggestion.
+        assert_eq!(correct_word(ru_symspell(), "потомуу", true), "потому");
+    }
+
+    #[test]
+    fn shift_space_commits_raw_word_with_space_and_remembers_it() {
+        let mut en = EnglishEngine::new();
+        for ch in "wrold".chars() {
+            en.handle_key(ev(true, &ch.to_string()));
+        }
+        let a = en.handle_key(ev_shift(true, " "));
+        assert_eq!(a, EngineAction::CommitAndRemember("wrold ".into()));
+        assert!(is_user_word("wrold"));
+        assert_eq!(en.state(), EngineState::Idle);
     }
 
     #[test]
