@@ -1,17 +1,16 @@
 use anyhow::Result;
 use calloop::EventLoop;
-use serde::Deserialize;
+use calloop::RegistrationToken;
+use calloop::channel::{self, Event as ChannelEvent, Sender};
+use calloop::timer::{TimeoutAction, Timer};
 use calloop_wayland_source::WaylandSource;
-use reji_engines::{InputEngine, Language};
+use reji_engines::{InputEngine, Language, Modifiers};
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
-use calloop::channel::{self, Event as ChannelEvent, Sender};
-use calloop::timer::{TimeoutAction, Timer};
-use calloop::RegistrationToken;
 use tracing::{debug, info, warn};
 
 use wayland_client::globals::registry_queue_init;
@@ -32,7 +31,7 @@ use xkbcommon::xkb::{self, Context, Keymap, State as XkbState};
 struct RepeatState {
     keycode: u32,
     utf8: String,
-    modifiers: reji_engines::Modifiers,
+    modifiers: Modifiers,
 }
 
 enum RepeatMsg {
@@ -44,184 +43,21 @@ enum RepeatMsg {
     Stop,
 }
 
-// Niri event stream (niri-ipc 26.x). Window ids are u64 and app_id is
-// optional: bracketless app windows legitimately report `null`.
-#[derive(Debug, Deserialize)]
-struct NiriWindow {
-    id: u64,
-    #[serde(default)]
-    app_id: Option<String>,
-    #[serde(default)]
-    is_focused: bool,
-}
-
-/// `Option` fields default to `None` when missing; Niri always sends `id`,
-/// so require the key to be present (missing `id` is a parse error).
-fn required_option_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::Number(n) => n
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| serde::de::Error::custom("window id must be u64 or null")),
-        _ => Err(serde::de::Error::custom("window id must be u64 or null")),
+/// Modifier bits from `zwp_input_method_keyboard_grab_v2.modifiers`.
+/// Shift=1, Ctrl=4, Alt=8, Super=64 (xkb modifier indices).
+fn modifiers_from_bits(bits: u32) -> Modifiers {
+    Modifiers {
+        ctrl: bits & 4 != 0,
+        alt: bits & 8 != 0,
+        super_key: bits & 64 != 0,
+        shift: bits & 1 != 0,
     }
 }
 
-#[derive(Debug, Deserialize)]
-enum NiriEvent {
-    WindowsChanged { windows: Vec<NiriWindow> },
-    WindowOpenedOrChanged { window: NiriWindow },
-    WindowClosed { id: u64 },
-    // The field is `id`, not `window_id`. None means no window has focus.
-    WindowFocusChanged {
-        #[serde(deserialize_with = "required_option_u64")]
-        id: Option<u64>,
-    },
-    Other,
-}
-
-/// Parse a Niri event line. Unknown variants are valid JSON and are ignored;
-/// malformed known variants are returned as errors so the caller can log them.
-fn parse_niri_event(line: &str) -> Result<NiriEvent, String> {
-    let value: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-    let name = value
-        .as_object()
-        .and_then(|obj| obj.keys().next().cloned())
-        .ok_or_else(|| "event is not a JSON object".to_string())?;
-    if matches!(
-        name.as_str(),
-        "WindowsChanged" | "WindowOpenedOrChanged" | "WindowClosed" | "WindowFocusChanged"
-    ) {
-        // The event carries only `id`; app_id is resolved from the local map.
-        serde_json::from_value(value).map_err(|e| format!("{name}: {e}"))
-    } else {
-        Ok(NiriEvent::Other)
-    }
-}
-
-const DIRECT_APPS: [&str; 5] = ["alacritty", "kitty", "foot", "wezterm", "ghostty"];
-
-fn is_direct_app(app_id: Option<&str>) -> bool {
-    app_id.is_some_and(|app| {
-        let lower = app.to_ascii_lowercase();
-        DIRECT_APPS.iter().any(|name| lower.contains(name))
-    })
-}
-
-/// Content purposes that must bypass the engine (password/pin/terminal).
-/// `normal` (0) must go through preedit in both EN and RU.
-fn direct_from_purpose(purpose: u32) -> bool {
-    matches!(purpose, 8 | 9 | 13)
-}
-
-fn compute_direct_mode(ipc_direct: bool, purpose: u32) -> bool {
-    ipc_direct || direct_from_purpose(purpose)
-}
-
-fn focused_app_id(
-    windows: &std::collections::HashMap<u64, Option<String>>,
-    focused: Option<u64>,
-) -> Option<String> {
-    focused.and_then(|id| windows.get(&id).cloned()).flatten()
-}
-
-/// Apply one Niri event to local state and return the resolved focused app_id.
-/// `WindowFocusChanged` carries only an id: the app_id always comes from `windows`.
-fn apply_niri_event(
-    event: NiriEvent,
-    windows: &mut std::collections::HashMap<u64, Option<String>>,
-    focused: &mut Option<u64>,
-) -> Option<String> {
-    match event {
-        NiriEvent::WindowsChanged { windows: list } => {
-            windows.clear();
-            for window in list {
-                if window.is_focused {
-                    *focused = Some(window.id);
-                }
-                windows.insert(window.id, window.app_id);
-            }
-        }
-        NiriEvent::WindowOpenedOrChanged { window } => {
-            if window.is_focused {
-                *focused = Some(window.id);
-            }
-            windows.insert(window.id, window.app_id);
-        }
-        NiriEvent::WindowClosed { id } => {
-            windows.remove(&id);
-            if *focused == Some(id) {
-                *focused = None;
-            }
-        }
-        NiriEvent::WindowFocusChanged { id } => {
-            *focused = id;
-        }
-        NiriEvent::Other => {}
-    }
-    focused_app_id(windows, *focused)
-}
-
-fn user_dict_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".local/share/reji/user_dict.txt"))
-}
-
-/// Load the words the user explicitly kept (Esc / Shift+Space) at startup.
-fn load_user_dictionary() {
-    let Some(path) = user_dict_path() else {
-        warn!("HOME is not set; user dictionary is disabled");
-        return;
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let n = reji_engines::load_user_dictionary(&text);
-            info!("loaded {} user dictionary words from {}", n, path.display());
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!("failed to read {}: {}", path.display(), e),
-    }
-}
-
-/// Persist a word the user committed without correction.
-fn remember_user_word(word: &str) {
-    let word = word.trim().to_lowercase();
-    if word.is_empty() {
-        return;
-    }
-    let Some(path) = user_dict_path() else {
-        warn!("HOME is not set; cannot remember word '{}'", word);
-        return;
-    };
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        if existing.lines().any(|line| line.trim() == word) {
-            return;
-        }
-    }
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            warn!("failed to create {}: {}", parent.display(), e);
-            return;
-        }
-    }
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            if let Err(e) = writeln!(file, "{}", word) {
-                warn!("failed to write {}: {}", path.display(), e);
-            } else {
-                info!("remembered word '{}' in {}", word, path.display());
-            }
-        }
-        Err(e) => warn!("failed to open {}: {}", path.display(), e),
-    }
+/// Ctrl/Alt/Super must never be interpreted as text: the physical key goes
+/// straight to the virtual keyboard so application hotkeys keep working.
+fn has_bypass_modifier(modifiers: Modifiers) -> bool {
+    modifiers.ctrl || modifiers.alt || modifiers.super_key
 }
 
 struct App {
@@ -246,10 +82,9 @@ struct App {
     mods_latched: u32,
     mods_locked: u32,
     group: u32,
-    pressed_virtual_keys: std::collections::HashSet<u32>,
-    is_direct_mode: Arc<AtomicBool>,
-    content_purpose: u32,
-    prev_direct: bool,
+    /// Keys whose press was forwarded to the virtual keyboard. Their release
+    /// must be forwarded too, even if modifiers changed in between.
+    pressed_virtual_keys: HashSet<u32>,
 
     repeat_rate: u32,
     repeat_delay: u32,
@@ -260,7 +95,7 @@ struct App {
 }
 
 impl App {
-    fn new(is_direct_mode: Arc<AtomicBool>, repeat_tx: Sender<RepeatMsg>) -> Result<Self> {
+    fn new(repeat_tx: Sender<RepeatMsg>) -> Result<Self> {
         let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
         let en_km =
             Keymap::new_from_names(&ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
@@ -289,10 +124,7 @@ impl App {
             mods_latched: 0,
             mods_locked: 0,
             group: 0,
-            pressed_virtual_keys: std::collections::HashSet::new(),
-            is_direct_mode,
-            content_purpose: 0,
-            prev_direct: false,
+            pressed_virtual_keys: HashSet::new(),
             repeat_rate: 25,
             repeat_delay: 400,
             repeat: None,
@@ -304,12 +136,6 @@ impl App {
 
     pub fn switch_language(&mut self) {
         self.bump_repeat();
-        // Clear the visible preedit synchronously in the IPC callback; a new
-        // engine alone would leave stale text on screen until the next key.
-        if let Some(im) = &self.input_method {
-            im.set_preedit_string(String::new(), 0, 0);
-            im.commit(self.serial);
-        }
         self.lang = self.lang.next();
         self.engine = reji_engines::make_engine(self.lang);
         info!("switched language to {}", self.lang.as_str());
@@ -328,6 +154,16 @@ impl App {
         self.bump_repeat();
     }
 
+    /// Only the JP engine ever produces preedit; drop it before committing a
+    /// candidate. EN/RU never touch this protocol request.
+    fn clear_preedit(&self) {
+        if self.lang == Language::Jp
+            && let Some(im) = &self.input_method
+        {
+            im.set_preedit_string(String::new(), 0, 0);
+        }
+    }
+
     fn apply_action(
         &mut self,
         action: reji_engines::EngineAction,
@@ -337,25 +173,16 @@ impl App {
     ) -> bool {
         match action {
             reji_engines::EngineAction::Commit(s) => {
+                self.clear_preedit();
                 if let Some(im) = &self.input_method {
-                    im.set_preedit_string(String::new(), 0, 0);
                     im.commit_string(s);
                     im.commit(self.serial);
                 }
                 false
             }
-            reji_engines::EngineAction::CommitAndRemember(s) => {
-                if let Some(im) = &self.input_method {
-                    im.set_preedit_string(String::new(), 0, 0);
-                    im.commit_string(s.clone());
-                    im.commit(self.serial);
-                }
-                remember_user_word(&s);
-                false
-            }
             reji_engines::EngineAction::CommitAndForward(s) => {
+                self.clear_preedit();
                 if let Some(im) = &self.input_method {
-                    im.set_preedit_string(String::new(), 0, 0);
                     im.commit_string(s);
                     im.commit(self.serial);
                 }
@@ -380,7 +207,7 @@ impl App {
                 }
                 false
             }
-            reji_engines::EngineAction::Forward | reji_engines::EngineAction::PassThrough => {
+            reji_engines::EngineAction::PassThrough => {
                 if let Some(vk) = &self.vk {
                     vk.key(time, key, st);
                 }
@@ -413,9 +240,18 @@ impl App {
 
     fn is_modifier_key(&self, keycode: u32) -> bool {
         let sym: u32 = match self.lang {
-            Language::En => self.en_xkb.key_get_one_sym(xkb::Keycode::new(keycode + 8)).into(),
-            Language::Ru => self.ru_xkb.key_get_one_sym(xkb::Keycode::new(keycode + 8)).into(),
-            Language::Jp => self.en_xkb.key_get_one_sym(xkb::Keycode::new(keycode + 8)).into(),
+            Language::En => self
+                .en_xkb
+                .key_get_one_sym(xkb::Keycode::new(keycode + 8))
+                .into(),
+            Language::Ru => self
+                .ru_xkb
+                .key_get_one_sym(xkb::Keycode::new(keycode + 8))
+                .into(),
+            Language::Jp => self
+                .en_xkb
+                .key_get_one_sym(xkb::Keycode::new(keycode + 8))
+                .into(),
         };
         matches!(
             sym,
@@ -517,16 +353,17 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
         match event {
             Event::Activate => {
                 info!("input method activate (lang={})", state.lang.as_str());
+                // Activate resets pending preedit/commit state in the compositor.
                 state.engine.reset();
                 if state.keyboard_grab.is_none() {
                     let grab = proxy.grab_keyboard(qh, ());
                     state.keyboard_grab = Some(grab);
                 }
-                if state.vk.is_none() {
-                    if let (Some(mgr), Some(seat)) = (&state.vk_manager, &state.seat) {
-                        let vk = mgr.create_virtual_keyboard(seat, qh, ());
-                        state.vk = Some(vk);
-                    }
+                if state.vk.is_none()
+                    && let (Some(mgr), Some(seat)) = (&state.vk_manager, &state.seat)
+                {
+                    let vk = mgr.create_virtual_keyboard(seat, qh, ());
+                    state.vk = Some(vk);
                 }
             }
             Event::Deactivate => {
@@ -538,9 +375,6 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 }
                 state.pressed_virtual_keys.clear();
                 state.stop_repeat();
-                state.content_purpose = 0;
-                state.prev_direct = false;
-                state.engine.set_direct_mode(state.is_direct_mode.load(Ordering::Relaxed));
                 if let Some(grab) = state.keyboard_grab.take() {
                     grab.release();
                 }
@@ -548,13 +382,6 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             Event::Done => {
                 state.serial = state.serial.wrapping_add(1);
                 debug!("done serial={}", state.serial);
-            }
-            Event::SurroundingText { .. } => {}
-            Event::TextChangeCause { .. } => {}
-            Event::ContentType { hint: _, purpose } => {
-                let p: u32 = purpose.into();
-                state.content_purpose = p;
-                info!("content type purpose raw={} direct={}", p, direct_from_purpose(p));
             }
             Event::Unavailable => {
                 warn!("input method unavailable");
@@ -596,8 +423,8 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 // Every key transition invalidates any pending repeat tick.
                 state.bump_repeat();
 
-                // If this key was previously forwarded as pressed, unconditionally
-                // forward the release (and any paired event) regardless of modifiers.
+                // If this key was previously forwarded as pressed, release it
+                // on the virtual keyboard regardless of the current modifiers.
                 if !pressed && state.pressed_virtual_keys.remove(&key) {
                     if let Some(vk) = &state.vk {
                         vk.key(time, key, st);
@@ -606,17 +433,14 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 }
 
                 let mods_active = state.mods_depressed | state.mods_latched | state.mods_locked;
-                let ctrl = mods_active & 4 != 0;
-                let alt = mods_active & 8 != 0;
-                let superk = mods_active & 64 != 0;
+                let modifiers = modifiers_from_bits(mods_active);
 
                 // Modifier bypass: forward directly in latin/physical mapping.
-                if ctrl || alt || superk {
-                    let st: u32 = key_state.into();
+                if has_bypass_modifier(modifiers) {
                     if let Some(vk) = &state.vk {
                         vk.key(time, key, st);
                     }
-                    if st == 1 {
+                    if pressed {
                         state.pressed_virtual_keys.insert(key);
                     } else {
                         state.pressed_virtual_keys.remove(&key);
@@ -625,11 +449,11 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 }
 
                 let xkb_keycode = key + 8;
-
                 let utf8 = match state.lang {
-                    Language::En => state.en_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
                     Language::Ru => state.ru_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
-                    Language::Jp => state.en_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
+                    Language::En | Language::Jp => {
+                        state.en_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode))
+                    }
                 };
 
                 let kd = if pressed {
@@ -638,55 +462,14 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     xkb::KeyDirection::Up
                 };
                 match state.lang {
-                    Language::En => {
-                        state.en_xkb.update_key(xkb::Keycode::new(xkb_keycode), kd);
-                    }
                     Language::Ru => {
                         state.ru_xkb.update_key(xkb::Keycode::new(xkb_keycode), kd);
                     }
-                    Language::Jp => {
+                    Language::En | Language::Jp => {
                         state.en_xkb.update_key(xkb::Keycode::new(xkb_keycode), kd);
                     }
                 }
 
-                // Direct mode comes from the focused Niri app (terminals) or
-                // from sensitive/terminal content. Browser normal text (0)
-                // always stays in the preedit path for both EN and RU.
-                let ipc_direct = state.is_direct_mode.load(Ordering::Relaxed);
-                let direct = compute_direct_mode(ipc_direct, state.content_purpose);
-                if direct != state.prev_direct {
-                    info!(
-                        "input path: {} (niri_direct={}, purpose={})",
-                        if direct { "direct" } else { "preedit" },
-                        ipc_direct,
-                        state.content_purpose
-                    );
-                }
-                if direct && !state.prev_direct {
-                    // Flush uncommitted preedit.
-                    let fa = state.engine.flush_preedit();
-                    match fa {
-                        reji_engines::EngineAction::Commit(s)
-                        | reji_engines::EngineAction::CommitAndRemember(s)
-                        | reji_engines::EngineAction::CommitAndForward(s) => {
-                            if let Some(im) = &state.input_method {
-                                im.set_preedit_string(String::new(), 0, 0);
-                                im.commit_string(s);
-                                im.commit(state.serial);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                state.prev_direct = direct;
-                state.engine.set_direct_mode(direct);
-
-                let modifiers = reji_engines::Modifiers {
-                    ctrl,
-                    alt,
-                    super_key: superk,
-                    shift: mods_active & 1 != 0,
-                };
                 let ev = reji_engines::KeyEvent {
                     pressed,
                     keycode: key,
@@ -695,14 +478,12 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     modifiers,
                 };
                 let action = state.engine.handle_key(ev);
-                let handled_for_repeat = matches!(
-                    action,
-                    reji_engines::EngineAction::Commit(_)
-                        | reji_engines::EngineAction::SetPreedit { .. }
-                );
+                // EN forwards everything; RU commits printable characters.
+                // Only committed characters need an IME-driven repeat, since
+                // the window never sees their virtual-key press.
+                let handled_for_repeat = matches!(action, reji_engines::EngineAction::Commit(_));
                 let forwarded_to_vk = state.apply_action(action, time, key, st);
 
-                // Start auto-repeat for engine-handled printable keys.
                 if pressed
                     && handled_for_repeat
                     && !forwarded_to_vk
@@ -711,7 +492,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 {
                     state.repeat = Some(RepeatState {
                         keycode: key,
-                        utf8: utf8.clone(),
+                        utf8,
                         modifiers,
                     });
                     let interval_ms = 1000u64 / state.repeat_rate as u64;
@@ -760,9 +541,9 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
     }
 }
 
-fn socket_path() -> std::path::PathBuf {
+fn socket_path() -> PathBuf {
     let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    std::path::PathBuf::from(base).join("reji.sock")
+    PathBuf::from(base).join("reji.sock")
 }
 
 fn main() -> Result<()> {
@@ -809,77 +590,8 @@ fn main() -> Result<()> {
         registry_queue_init(&conn).map_err(|e| anyhow::anyhow!("registry: {e}"))?;
     let qh = event_queue.handle();
 
-    // Niri IPC thread: track focused app_id for direct mode.
-    let is_direct_mode = Arc::new(AtomicBool::new(false));
-    let is_direct_clone = is_direct_mode.clone();
-    info!("Niri IPC: starting event stream thread");
-    std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        let socket_path = std::env::var("NIRI_SOCKET").unwrap_or_default();
-        if socket_path.is_empty() {
-            warn!("Niri IPC: NIRI_SOCKET is not set, direct mode stays disabled");
-            return;
-        }
-        info!("Niri IPC: connecting to {}", socket_path);
-        let stream = match UnixStream::connect(&socket_path) {
-            Ok(s) => {
-                info!("Niri IPC: connected to {}", socket_path);
-                s
-            }
-            Err(e) => {
-                warn!("Niri IPC: failed to connect to {}: {}", socket_path, e);
-                return;
-            }
-        };
-        match stream.try_clone() {
-            Ok(mut writer) => match writer.write_all(b"{\"EventStream\":null}\n") {
-                Ok(()) => info!("Niri IPC: subscribed to EventStream"),
-                Err(e) => warn!("Niri IPC: EventStream request failed: {}", e),
-            },
-            Err(e) => warn!("Niri IPC: failed to clone socket for writing: {}", e),
-        }
-
-        let reader = BufReader::new(stream);
-        let mut windows: std::collections::HashMap<u64, Option<String>> =
-            std::collections::HashMap::new();
-        let mut focused: Option<u64> = None;
-        let mut current_app_id: Option<Option<String>> = None;
-        let mut current_direct = false;
-
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    warn!("Niri IPC: read error: {}", e);
-                    break;
-                }
-            };
-            let event = match parse_niri_event(&line) {
-                Ok(event) => event,
-                Err(e) => {
-                    let preview: String = line.chars().take(200).collect();
-                    warn!("Niri IPC: JSON parse error: {}; line: {}", e, preview);
-                    continue;
-                }
-            };
-            let app_id = apply_niri_event(event, &mut windows, &mut focused);
-
-            if current_app_id.as_ref() != Some(&app_id) {
-                info!("Niri IPC: app_id {:?} -> {:?}", current_app_id, app_id);
-                current_app_id = Some(app_id.clone());
-            }
-            let direct = is_direct_app(app_id.as_deref());
-            if direct != current_direct {
-                info!("Niri IPC: is_direct_mode {} -> {}", current_direct, direct);
-                current_direct = direct;
-                is_direct_clone.store(direct, Ordering::Relaxed);
-            }
-        }
-        warn!("Niri IPC: event stream ended");
-    });
-
     let (repeat_tx, repeat_channel) = channel::channel::<RepeatMsg>();
-    let mut app = App::new(is_direct_mode.clone(), repeat_tx)?;
+    let mut app = App::new(repeat_tx)?;
 
     // bind managers
     if let Ok(m) = globals.bind::<ZwpInputMethodManagerV2, _, _>(&qh, 1..=1, ()) {
@@ -910,8 +622,6 @@ fn main() -> Result<()> {
         app.input_method = Some(im);
     }
 
-    load_user_dictionary();
-    reji_engines::log_dictionary_sizes();
     info!("reji daemon started (socket {})", sp.display());
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
@@ -993,7 +703,7 @@ fn main() -> Result<()> {
                             app.switch_language();
                             let _ = stream.write_all(b"ok\n");
                         } else if cmd == "status" {
-                            let _ = write!(stream, "{}\n", app.lang.as_str());
+                            let _ = writeln!(stream, "{}", app.lang.as_str());
                         } else {
                             let _ = stream.write_all(b"unknown\n");
                         }
@@ -1024,93 +734,57 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    fn event(json: &str) -> NiriEvent {
-        parse_niri_event(json).expect("valid Niri event")
+    #[test]
+    fn modifier_bits_are_decoded_from_the_grab_event() {
+        let none = modifiers_from_bits(0);
+        assert_eq!(none, Modifiers::default());
+        assert!(!has_bypass_modifier(none));
+
+        let shift = modifiers_from_bits(1);
+        assert!(shift.shift);
+        assert!(!has_bypass_modifier(shift), "Shift must not bypass RU text");
+
+        let ctrl = modifiers_from_bits(4);
+        assert!(ctrl.ctrl);
+        assert!(has_bypass_modifier(ctrl));
+
+        let alt = modifiers_from_bits(8);
+        assert!(alt.alt);
+        assert!(has_bypass_modifier(alt));
+
+        let super_key = modifiers_from_bits(64);
+        assert!(super_key.super_key);
+        assert!(has_bypass_modifier(super_key));
     }
 
     #[test]
-    fn focus_changed_resolves_app_id_from_window_map() {
-        let mut windows = std::collections::HashMap::new();
-        windows.insert(42, Some("Alacritty".to_string()));
-        windows.insert(7, Some("org.chromium.Chromium".to_string()));
-        let mut focused = None;
-
-        // The event itself has no app_id; it must come from the map.
-        let app = apply_niri_event(
-            event(r#"{"WindowFocusChanged":{"id":7}}"#),
-            &mut windows,
-            &mut focused,
-        );
-        assert_eq!(focused, Some(7));
-        assert_eq!(app.as_deref(), Some("org.chromium.Chromium"));
-        assert!(!is_direct_app(app.as_deref()));
-
-        let app = apply_niri_event(
-            event(r#"{"WindowFocusChanged":{"id":42}}"#),
-            &mut windows,
-            &mut focused,
-        );
-        assert_eq!(app.as_deref(), Some("Alacritty"));
-        assert!(is_direct_app(app.as_deref()));
+    fn combined_modifiers_bypass_even_without_shift() {
+        // A hotkey may be pressed with several modifiers at once; none of
+        // them may turn the key into committed text.
+        for bits in [
+            4,
+            8,
+            64,
+            4 | 1,
+            8 | 1,
+            64 | 1,
+            4 | 8 | 64,
+            1 | 2 | 4 | 8 | 64,
+        ] {
+            let mods = modifiers_from_bits(bits);
+            assert!(
+                has_bypass_modifier(mods),
+                "modifier bits {bits} must bypass the engine"
+            );
+        }
     }
 
     #[test]
-    fn null_app_id_and_unfocus_are_handled() {
-        let mut windows = std::collections::HashMap::new();
-        windows.insert(3, None);
-        let mut focused = Some(3);
-        let app = apply_niri_event(
-            event(r#"{"WindowFocusChanged":{"id":3}}"#),
-            &mut windows,
-            &mut focused,
-        );
-        assert_eq!(app, None);
-        assert!(!is_direct_app(app.as_deref()));
-
-        let app = apply_niri_event(
-            event(r#"{"WindowFocusChanged":{"id":null}}"#),
-            &mut windows,
-            &mut focused,
-        );
-        assert_eq!(focused, None);
-        assert_eq!(app, None);
-    }
-
-    #[test]
-    fn unknown_niri_events_do_not_break_the_stream() {
-        let mut windows = std::collections::HashMap::new();
-        windows.insert(1, Some("foot".to_string()));
-        let mut focused = None;
-        let app = apply_niri_event(
-            event(r#"{"WorkspacesChanged":{"workspaces":[]}}"#),
-            &mut windows,
-            &mut focused,
-        );
-        assert_eq!(app, None);
-        assert!(windows.contains_key(&1));
-    }
-
-    #[test]
-    fn malformed_known_event_is_reported() {
-        // Old code looked for `window_id`; a malformed focus event must be
-        // surfaced as a parse error instead of silently changing nothing.
-        let err = parse_niri_event(r#"{"WindowFocusChanged":{"window_id":7}}"#)
-            .expect_err("malformed event must fail");
-        assert!(err.contains("WindowFocusChanged"));
-    }
-
-    #[test]
-    fn normal_content_never_forces_direct_mode() {
-        assert!(!direct_from_purpose(0)); // normal (browser)
-        assert!(!direct_from_purpose(1)); // alpha
-        assert!(direct_from_purpose(8)); // password
-        assert!(direct_from_purpose(9)); // pin
-        assert!(direct_from_purpose(13)); // terminal
-
-        // Browser: raw=0 with no terminal app -> preedit for EN and RU.
-        assert!(!compute_direct_mode(false, 0));
-        // Terminal app or terminal purpose -> direct.
-        assert!(compute_direct_mode(true, 0));
-        assert!(compute_direct_mode(false, 13));
+    fn caps_lock_bit_does_not_bypass() {
+        // Locked modifiers are reported in mods_locked and merged into the
+        // same bitmask; Caps alone must still allow RU text input.
+        let mods = modifiers_from_bits(2);
+        assert!(!has_bypass_modifier(mods));
+        assert!(!mods.shift && !mods.ctrl && !mods.alt && !mods.super_key);
     }
 }
