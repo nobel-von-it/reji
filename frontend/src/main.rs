@@ -30,6 +30,7 @@ use xkbcommon::xkb::{self, Context, Keymap, State as XkbState};
 #[derive(Debug, Clone)]
 struct RepeatState {
     keycode: u32,
+    keysym: u32,
     utf8: String,
     modifiers: Modifiers,
 }
@@ -136,6 +137,10 @@ impl App {
 
     pub fn switch_language(&mut self) {
         self.bump_repeat();
+        // Must happen while the current language is still JP: this applies
+        // SetPreedit to the input method before the engine is replaced.
+        let flush = self.engine.flush_preedit();
+        let _ = self.apply_action(flush, 0, 0, 0);
         self.lang = self.lang.next();
         self.engine = reji_engines::make_engine(self.lang);
         info!("switched language to {}", self.lang.as_str());
@@ -180,22 +185,6 @@ impl App {
                 }
                 false
             }
-            reji_engines::EngineAction::CommitAndForward(s) => {
-                self.clear_preedit();
-                if let Some(im) = &self.input_method {
-                    im.commit_string(s);
-                    im.commit(self.serial);
-                }
-                if let Some(vk) = &self.vk {
-                    vk.key(time, key, st);
-                }
-                if st == 1 {
-                    self.pressed_virtual_keys.insert(key);
-                } else {
-                    self.pressed_virtual_keys.remove(&key);
-                }
-                true
-            }
             reji_engines::EngineAction::SetPreedit {
                 text,
                 cursor_begin,
@@ -203,6 +192,19 @@ impl App {
             } => {
                 if let Some(im) = &self.input_method {
                     im.set_preedit_string(text, cursor_begin, cursor_end);
+                    im.commit(self.serial);
+                }
+                false
+            }
+            reji_engines::EngineAction::CommitAndSetPreedit {
+                text,
+                preedit,
+                cursor_begin,
+                cursor_end,
+            } => {
+                if let Some(im) = &self.input_method {
+                    im.commit_string(text);
+                    im.set_preedit_string(preedit, cursor_begin, cursor_end);
                     im.commit(self.serial);
                 }
                 false
@@ -230,11 +232,18 @@ impl App {
         let ev = reji_engines::KeyEvent {
             pressed: true,
             keycode: state.keycode,
-            keysym: 0,
+            keysym: state.keysym,
             utf8: state.utf8.clone(),
             modifiers: state.modifiers,
         };
         let action = self.engine.handle_key(ev);
+        // A repeat is only started for IME-handled presses. If the engine
+        // later fails (e.g. Mozc IPC goes down), never inject a virtual-key
+        // press that has no matching release.
+        if matches!(action, reji_engines::EngineAction::PassThrough) {
+            warn!("IME repeat for keycode {} was not handled", state.keycode);
+            return;
+        }
         let _ = self.apply_action(action, 0, state.keycode, 1);
     }
 
@@ -449,11 +458,15 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 }
 
                 let xkb_keycode = key + 8;
-                let utf8 = match state.lang {
-                    Language::Ru => state.ru_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
-                    Language::En | Language::Jp => {
-                        state.en_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode))
-                    }
+                let (utf8, keysym) = match state.lang {
+                    Language::Ru => (
+                        state.ru_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
+                        state.ru_xkb.key_get_one_sym(xkb::Keycode::new(xkb_keycode)),
+                    ),
+                    Language::En | Language::Jp => (
+                        state.en_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
+                        state.en_xkb.key_get_one_sym(xkb::Keycode::new(xkb_keycode)),
+                    ),
                 };
 
                 let kd = if pressed {
@@ -473,15 +486,20 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 let ev = reji_engines::KeyEvent {
                     pressed,
                     keycode: key,
-                    keysym: 0,
+                    keysym: keysym.into(),
                     utf8: utf8.clone(),
                     modifiers,
                 };
                 let action = state.engine.handle_key(ev);
-                // EN forwards everything; RU commits printable characters.
-                // Only committed characters need an IME-driven repeat, since
-                // the window never sees their virtual-key press.
-                let handled_for_repeat = matches!(action, reji_engines::EngineAction::Commit(_));
+                // EN forwards everything; RU commits printable characters;
+                // JP drives composition in Mozc. Only IME-handled keys need a
+                // daemon repeat, since the window never sees their vk press.
+                let handled_for_repeat = matches!(
+                    action,
+                    reji_engines::EngineAction::Commit(_)
+                        | reji_engines::EngineAction::SetPreedit { .. }
+                        | reji_engines::EngineAction::CommitAndSetPreedit { .. }
+                );
                 let forwarded_to_vk = state.apply_action(action, time, key, st);
 
                 if pressed
@@ -492,6 +510,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 {
                     state.repeat = Some(RepeatState {
                         keycode: key,
+                        keysym: keysym.into(),
                         utf8,
                         modifiers,
                     });

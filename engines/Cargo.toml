@@ -4,4 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+prost.workspace = true
+libc.workspace = true
 tracing.workspace = true

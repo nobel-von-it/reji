@@ -4,8 +4,12 @@
 //!
 //! EN and RU never compose text: EN forwards every key to the virtual
 //! keyboard, RU commits printable characters straight to the text input.
-//! Preedit and candidate selection are reserved for the future JP (Mozc)
-//! engine.
+//! JP is backed by `mozc_server` over its abstract UNIX socket; it is the only
+//! engine that uses preedit and candidate data.
+
+mod mozc;
+
+pub use mozc::{MozcCandidate, MozcClient, MozcEngine, MozcIpcClient, MozcResponse, parse_output};
 
 /// State of the input engine finite state machine.
 ///
@@ -42,11 +46,17 @@ pub struct KeyEvent {
 pub enum EngineAction {
     /// Commit the given text directly (RU printable characters, JP candidates).
     Commit(String),
-    /// Commit text, then forward the originating key to the window (JP).
-    CommitAndForward(String),
     /// Update the preedit string (text, cursor_begin, cursor_end). JP only.
     SetPreedit {
         text: String,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    /// Commit text and immediately replace the preedit in one batch (JP).
+    /// Mozc may finish one conversion while starting another.
+    CommitAndSetPreedit {
+        text: String,
+        preedit: String,
         cursor_begin: i32,
         cursor_end: i32,
     },
@@ -61,6 +71,12 @@ pub trait InputEngine: Send {
     fn state(&self) -> EngineState;
     fn reset(&mut self);
     fn handle_key(&mut self, event: KeyEvent) -> EngineAction;
+
+    /// Clear any active composition before switching away from this engine.
+    /// Only JP overrides it; other engines have no preedit to drop.
+    fn flush_preedit(&mut self) -> EngineAction {
+        EngineAction::Consume
+    }
 }
 
 /// Language identifier.
@@ -88,11 +104,9 @@ impl Language {
         }
     }
     pub fn next(self) -> Self {
-        // Only working languages participate in the switch cycle; JP is a
-        // placeholder for a future sprint and is not reachable via switch.
         match self {
             Language::En => Language::Ru,
-            Language::Ru => Language::En,
+            Language::Ru => Language::Jp,
             Language::Jp => Language::En,
         }
     }
@@ -107,11 +121,6 @@ impl Language {
 /// empty string (arrows and other non-printing keysyms) are not.
 fn is_printable(utf8: &str) -> bool {
     !utf8.is_empty() && !utf8.chars().any(char::is_control)
-}
-
-/// JP placeholder: a separator commits the buffered reading.
-fn is_separator(c: char) -> bool {
-    c.is_whitespace() || c.is_ascii_punctuation()
 }
 
 // ---------------------------------------------------------------------------
@@ -185,84 +194,20 @@ impl InputEngine for RussianEngine {
 }
 
 // ---------------------------------------------------------------------------
-// JP engine (placeholder for Mozc): the only consumer of preedit
+// Engine factory
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Default)]
-pub struct JapaneseEngine {
-    state: EngineState,
-    preedit: String,
-}
-
-impl InputEngine for JapaneseEngine {
-    fn state(&self) -> EngineState {
-        self.state
-    }
-
-    fn reset(&mut self) {
-        self.state = EngineState::Idle;
-        self.preedit.clear();
-    }
-
-    fn handle_key(&mut self, event: KeyEvent) -> EngineAction {
-        if !event.pressed {
-            return if event.utf8.is_empty() {
-                EngineAction::PassThrough
-            } else {
-                EngineAction::Consume
-            };
-        }
-        if event.utf8.is_empty() {
-            return EngineAction::PassThrough;
-        }
-
-        let utf8 = event.utf8;
-        if utf8.chars().any(char::is_control) {
-            if !self.preedit.is_empty() {
-                let word = std::mem::take(&mut self.preedit);
-                self.state = EngineState::Idle;
-                return EngineAction::CommitAndForward(word);
-            }
-            return EngineAction::PassThrough;
-        }
-
-        if utf8.chars().next().is_some_and(is_separator) {
-            if !self.preedit.is_empty() {
-                let word = std::mem::take(&mut self.preedit);
-                self.state = EngineState::Idle;
-                return EngineAction::Commit(format!("{word}{utf8}"));
-            }
-            return EngineAction::PassThrough;
-        }
-
-        self.preedit.push_str(&utf8);
-        self.state = EngineState::Composing;
-        let cursor = self.preedit.len() as i32;
-        EngineAction::SetPreedit {
-            text: self.preedit.clone(),
-            cursor_begin: cursor,
-            cursor_end: cursor,
-        }
-    }
-}
-
-impl JapaneseEngine {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
 
 pub fn make_engine(lang: Language) -> Box<dyn InputEngine> {
     match lang {
         Language::En => Box::new(EnglishEngine),
         Language::Ru => Box::new(RussianEngine),
-        Language::Jp => Box::new(JapaneseEngine::new()),
+        Language::Jp => Box::new(MozcEngine::new()),
     }
 }
 
 pub type EnEngine = EnglishEngine;
 pub type RuEngine = RussianEngine;
-pub type JpEngine = JapaneseEngine;
+pub type JpEngine = MozcEngine;
 
 #[cfg(test)]
 mod tests {
@@ -482,63 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn japanese_still_buffers_preedit() {
-        let mut jp = JapaneseEngine::new();
-        assert_eq!(jp.state(), EngineState::Idle);
-        assert_eq!(
-            jp.handle_key(ev(true, "あ")),
-            EngineAction::SetPreedit {
-                text: "あ".into(),
-                cursor_begin: 3,
-                cursor_end: 3,
-            }
-        );
-        assert_eq!(jp.state(), EngineState::Composing);
-        assert_eq!(
-            jp.handle_key(ev(true, "い")),
-            EngineAction::SetPreedit {
-                text: "あい".into(),
-                cursor_begin: 6,
-                cursor_end: 6,
-            }
-        );
-    }
-
-    #[test]
-    fn japanese_commits_buffered_text_on_separator_and_control_key() {
-        let mut jp = JapaneseEngine::new();
-        jp.handle_key(ev(true, "あ"));
-        assert_eq!(
-            jp.handle_key(ev(true, " ")),
-            EngineAction::Commit("あ ".into())
-        );
-        assert_eq!(jp.state(), EngineState::Idle);
-
-        jp.handle_key(ev(true, "い"));
-        assert_eq!(
-            jp.handle_key(ev(true, "\r")),
-            EngineAction::CommitAndForward("い".into())
-        );
-        assert_eq!(jp.state(), EngineState::Idle);
-    }
-
-    #[test]
-    fn japanese_reset_clears_preedit() {
-        let mut jp = JapaneseEngine::new();
-        jp.handle_key(ev(true, "あ"));
-        jp.reset();
-        assert_eq!(jp.state(), EngineState::Idle);
-        assert_eq!(
-            jp.handle_key(ev(true, "い")),
-            EngineAction::SetPreedit {
-                text: "い".into(),
-                cursor_begin: 3,
-                cursor_end: 3,
-            }
-        );
-    }
-
-    #[test]
     fn make_engine_wires_the_expected_behaviour() {
         let en = make_engine(Language::En);
         assert_eq!(en.state(), EngineState::Idle);
@@ -549,23 +437,21 @@ mod tests {
 
         let mut en = make_engine(Language::En);
         let mut ru = make_engine(Language::Ru);
-        let mut jp = make_engine(Language::Jp);
         assert_eq!(en.handle_key(ev(true, "a")), EngineAction::PassThrough);
         assert_eq!(
             ru.handle_key(ev(true, "а")),
             EngineAction::Commit("а".into())
         );
-        assert!(matches!(
-            jp.handle_key(ev(true, "あ")),
-            EngineAction::SetPreedit { .. }
-        ));
+        assert_eq!(en.flush_preedit(), EngineAction::Consume);
+        assert_eq!(ru.flush_preedit(), EngineAction::Consume);
     }
 
     #[test]
-    fn language_cycle_excludes_jp() {
+    fn language_cycle_includes_jp() {
         assert_eq!(Language::En.next(), Language::Ru);
-        assert_eq!(Language::Ru.next(), Language::En);
+        assert_eq!(Language::Ru.next(), Language::Jp);
         assert_eq!(Language::Jp.next(), Language::En);
         assert_eq!(Language::parse("ru"), Some(Language::Ru));
+        assert_eq!(Language::parse("jp"), Some(Language::Jp));
     }
 }
