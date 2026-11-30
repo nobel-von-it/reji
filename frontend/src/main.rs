@@ -4,13 +4,13 @@ use calloop::RegistrationToken;
 use calloop::channel::{self, Event as ChannelEvent, Sender};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop_wayland_source::WaylandSource;
-use reji_engines::{InputEngine, Language, Modifiers};
+use reji_engines::{InputEngine, Language, Modifiers, MruSwitcher};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use wayland_client::globals::registry_queue_init;
@@ -76,7 +76,8 @@ struct App {
     en_xkb: XkbState,
     ru_xkb: XkbState,
 
-    lang: Language,
+    /// MRU order, current cycle position and switch series timestamp.
+    mru: MruSwitcher,
     engine: Box<dyn InputEngine>,
 
     mods_depressed: u32,
@@ -119,7 +120,7 @@ impl App {
             xkb_context: ctx,
             en_xkb: en_state,
             ru_xkb: ru_state,
-            lang: Language::En,
+            mru: MruSwitcher::new(),
             engine: reji_engines::make_engine(Language::En),
             mods_depressed: 0,
             mods_latched: 0,
@@ -137,13 +138,21 @@ impl App {
 
     pub fn switch_language(&mut self) {
         self.bump_repeat();
-        // Must happen while the current language is still JP: this applies
-        // SetPreedit to the input method before the engine is replaced.
-        let flush = self.engine.flush_preedit();
-        let _ = self.apply_action(flush, 0, 0, 0);
-        self.lang = self.lang.next();
-        self.engine = reji_engines::make_engine(self.lang);
-        info!("switched language to {}", self.lang.as_str());
+        let current = self.mru.current();
+        let next = self.mru.handle_switch(Instant::now());
+
+        if next != current {
+            // Must happen while the current language is still JP: this applies
+            // SetPreedit to the input method before the engine is replaced.
+            let flush = self.engine.flush_preedit();
+            let _ = self.apply_action(flush, 0, 0, 0);
+            self.engine = reji_engines::make_engine(next);
+        }
+        info!(
+            "switched language to {} (mru: {:?})",
+            next.as_str(),
+            self.mru.order()
+        );
     }
 
     fn bump_repeat(&mut self) {
@@ -162,7 +171,7 @@ impl App {
     /// Only the JP engine ever produces preedit; drop it before committing a
     /// candidate. EN/RU never touch this protocol request.
     fn clear_preedit(&self) {
-        if self.lang == Language::Jp
+        if self.mru.current() == Language::Jp
             && let Some(im) = &self.input_method
         {
             im.set_preedit_string(String::new(), 0, 0);
@@ -248,7 +257,7 @@ impl App {
     }
 
     fn is_modifier_key(&self, keycode: u32) -> bool {
-        let sym: u32 = match self.lang {
+        let sym: u32 = match self.mru.current() {
             Language::En => self
                 .en_xkb
                 .key_get_one_sym(xkb::Keycode::new(keycode + 8))
@@ -361,7 +370,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
         use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event;
         match event {
             Event::Activate => {
-                info!("input method activate (lang={})", state.lang.as_str());
+                info!(
+                    "input method activate (lang={})",
+                    state.mru.current().as_str()
+                );
                 // Activate resets pending preedit/commit state in the compositor.
                 state.engine.reset();
                 if state.keyboard_grab.is_none() {
@@ -446,6 +458,11 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
 
                 // Modifier bypass: forward directly in latin/physical mapping.
                 if has_bypass_modifier(modifiers) {
+                    // A hotkey press ends the switch series but never commits
+                    // an MRU choice (no text was typed).
+                    if pressed {
+                        state.mru.note_key_press("");
+                    }
                     if let Some(vk) = &state.vk {
                         vk.key(time, key, st);
                     }
@@ -458,7 +475,8 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                 }
 
                 let xkb_keycode = key + 8;
-                let (utf8, keysym) = match state.lang {
+                let lang = state.mru.current();
+                let (utf8, keysym) = match lang {
                     Language::Ru => (
                         state.ru_xkb.key_get_utf8(xkb::Keycode::new(xkb_keycode)),
                         state.ru_xkb.key_get_one_sym(xkb::Keycode::new(xkb_keycode)),
@@ -469,12 +487,19 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                     ),
                 };
 
+                // Typing a printable character fixes the active language as
+                // the most recently used one. EN forwards printable keys too,
+                // so this must not depend on the engine action.
+                if pressed {
+                    state.mru.note_key_press(&utf8);
+                }
+
                 let kd = if pressed {
                     xkb::KeyDirection::Down
                 } else {
                     xkb::KeyDirection::Up
                 };
-                match state.lang {
+                match lang {
                     Language::Ru => {
                         state.ru_xkb.update_key(xkb::Keycode::new(xkb_keycode), kd);
                     }
@@ -722,7 +747,7 @@ fn main() -> Result<()> {
                             app.switch_language();
                             let _ = stream.write_all(b"ok\n");
                         } else if cmd == "status" {
-                            let _ = writeln!(stream, "{}", app.lang.as_str());
+                            let _ = writeln!(stream, "{}", app.mru.current().as_str());
                         } else {
                             let _ = stream.write_all(b"unknown\n");
                         }

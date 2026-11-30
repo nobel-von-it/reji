@@ -8,8 +8,10 @@
 //! engine that uses preedit and candidate data.
 
 mod mozc;
+mod mru;
 
 pub use mozc::{MozcCandidate, MozcClient, MozcEngine, MozcIpcClient, MozcResponse, parse_output};
+pub use mru::{MruSwitcher, SWITCH_SERIES_TIMEOUT};
 
 /// State of the input engine finite state machine.
 ///
@@ -119,7 +121,7 @@ impl Language {
 /// A printable character sequence from an xkb state: letters, digits,
 /// punctuation, symbols and space are all text; control characters and an
 /// empty string (arrows and other non-printing keysyms) are not.
-fn is_printable(utf8: &str) -> bool {
+pub(crate) fn is_printable(utf8: &str) -> bool {
     !utf8.is_empty() && !utf8.chars().any(char::is_control)
 }
 
