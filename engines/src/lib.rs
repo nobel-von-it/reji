@@ -97,6 +97,24 @@ impl Language {
             Language::Jp => "jp",
         }
     }
+
+    /// Short uppercase label used by one-shot `reji status` output.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Language::En => "EN",
+            Language::Ru => "RU",
+            Language::Jp => "JP",
+        }
+    }
+
+    /// Human-readable text for the Waybar language module.
+    pub fn waybar_text(&self) -> &'static str {
+        match self {
+            Language::En => "English",
+            Language::Ru => "Русский",
+            Language::Jp => "日本語",
+        }
+    }
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "en" | "english" => Some(Language::En),
@@ -446,6 +464,16 @@ mod tests {
         );
         assert_eq!(en.flush_preedit(), EngineAction::Consume);
         assert_eq!(ru.flush_preedit(), EngineAction::Consume);
+    }
+
+    #[test]
+    fn language_labels_are_uppercase_for_status() {
+        assert_eq!(Language::En.label(), "EN");
+        assert_eq!(Language::Ru.label(), "RU");
+        assert_eq!(Language::Jp.label(), "JP");
+        assert_eq!(Language::En.waybar_text(), "English");
+        assert_eq!(Language::Ru.waybar_text(), "Русский");
+        assert_eq!(Language::Jp.waybar_text(), "日本語");
     }
 
     #[test]

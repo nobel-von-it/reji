@@ -61,6 +61,66 @@ fn has_bypass_modifier(modifiers: Modifiers) -> bool {
     modifiers.ctrl || modifiers.alt || modifiers.super_key
 }
 
+/// Waybar `custom/reji` payload for the current language.
+fn waybar_json(lang: Language) -> String {
+    format!(
+        r#"{{"text": "{}", "alt": "{}", "class": "{}"}}"#,
+        lang.waybar_text(),
+        lang.as_str(),
+        lang.as_str()
+    )
+}
+
+/// Write one newline-terminated update to a subscriber.
+fn write_update(stream: &mut UnixStream, lang: Language) -> std::io::Result<()> {
+    writeln!(stream, "{}", waybar_json(lang))
+}
+
+/// Long-lived `reji watch` clients. Updates are tiny and writes are
+/// non-blocking, so a stuck subscriber can never stall the Wayland loop.
+#[derive(Default)]
+struct Watchers {
+    clients: Vec<UnixStream>,
+}
+
+impl Watchers {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Send the current state immediately, then keep the connection open.
+    fn add(&mut self, mut stream: UnixStream, lang: Language) {
+        if write_update(&mut stream, lang).is_ok() {
+            let _ = stream.set_nonblocking(true);
+            self.clients.push(stream);
+        }
+    }
+
+    /// Broadcast a language change; disconnected clients are dropped quietly.
+    fn broadcast(&mut self, lang: Language) {
+        self.clients.retain_mut(|stream| {
+            if write_update(stream, lang).is_ok() {
+                true
+            } else {
+                debug!("dropping disconnected watch client");
+                false
+            }
+        });
+    }
+}
+
+/// Pull one complete line from a buffer, leaving partial UTF-8 for the next
+/// read. Waybar receives one JSON object per line.
+fn take_line(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let pos = pending.iter().position(|&b| b == b'\n')?;
+    let mut line: Vec<u8> = pending.drain(..=pos).collect();
+    line.pop(); // '\n'
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Some(line)
+}
+
 struct App {
     seat: Option<WlSeat>,
     input_method_manager: Option<ZwpInputMethodManagerV2>,
@@ -79,6 +139,7 @@ struct App {
     /// MRU order, current cycle position and switch series timestamp.
     mru: MruSwitcher,
     engine: Box<dyn InputEngine>,
+    watchers: Watchers,
 
     mods_depressed: u32,
     mods_latched: u32,
@@ -122,6 +183,7 @@ impl App {
             ru_xkb: ru_state,
             mru: MruSwitcher::new(),
             engine: reji_engines::make_engine(Language::En),
+            watchers: Watchers::new(),
             mods_depressed: 0,
             mods_latched: 0,
             mods_locked: 0,
@@ -153,6 +215,7 @@ impl App {
             next.as_str(),
             self.mru.order()
         );
+        self.watchers.broadcast(next);
     }
 
     fn bump_repeat(&mut self) {
@@ -600,20 +663,37 @@ fn main() -> Result<()> {
 
     if args.len() > 1 {
         match args[1].as_str() {
-            "switch" => {
+            "switch" | "status" => {
                 let mut stream = UnixStream::connect(&sp)?;
-                stream.write_all(b"switch\n")?;
+                writeln!(stream, "{}", args[1])?;
                 let mut buf = [0u8; 64];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 print!("{}", String::from_utf8_lossy(&buf[..n]));
                 return Ok(());
             }
-            "status" => {
+            "watch" => {
                 let mut stream = UnixStream::connect(&sp)?;
-                stream.write_all(b"status\n")?;
-                let mut buf = [0u8; 64];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                print!("{}", String::from_utf8_lossy(&buf[..n]));
+                stream.write_all(b"watch\n")?;
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                let mut buf = [0u8; 512];
+                let mut pending = Vec::new();
+                loop {
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    pending.extend_from_slice(&buf[..n]);
+                    while let Some(line) = take_line(&mut pending) {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        writeln!(out, "{}", String::from_utf8_lossy(&line))?;
+                        out.flush()?;
+                    }
+                }
                 return Ok(());
             }
             other => {
@@ -747,7 +827,10 @@ fn main() -> Result<()> {
                             app.switch_language();
                             let _ = stream.write_all(b"ok\n");
                         } else if cmd == "status" {
-                            let _ = writeln!(stream, "{}", app.mru.current().as_str());
+                            let _ = writeln!(stream, "{}", app.mru.current().label());
+                        } else if cmd == "watch" {
+                            let lang = app.mru.current();
+                            app.watchers.add(stream, lang);
                         } else {
                             let _ = stream.write_all(b"unknown\n");
                         }
@@ -821,6 +904,86 @@ mod tests {
                 "modifier bits {bits} must bypass the engine"
             );
         }
+    }
+
+    #[test]
+    fn waybar_json_uses_waybar_custom_module_fields() {
+        assert_eq!(
+            waybar_json(Language::En),
+            r#"{"text": "English", "alt": "en", "class": "en"}"#
+        );
+        assert_eq!(
+            waybar_json(Language::Ru),
+            r#"{"text": "Русский", "alt": "ru", "class": "ru"}"#
+        );
+        assert_eq!(
+            waybar_json(Language::Jp),
+            r#"{"text": "日本語", "alt": "jp", "class": "jp"}"#
+        );
+    }
+
+    fn read_line(client: &mut UnixStream) -> String {
+        let mut buf = [0u8; 256];
+        let n = client.read(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    #[test]
+    fn watch_clients_get_initial_state_and_every_update() {
+        let mut watchers = Watchers::new();
+        let (daemon_a, mut client_a) = UnixStream::pair().unwrap();
+        let (daemon_b, mut client_b) = UnixStream::pair().unwrap();
+        watchers.add(daemon_a, Language::En);
+        watchers.add(daemon_b, Language::En);
+
+        let expected_en = format!("{}\n", waybar_json(Language::En));
+        assert_eq!(read_line(&mut client_a), expected_en);
+        assert_eq!(read_line(&mut client_b), expected_en);
+
+        watchers.broadcast(Language::Ru);
+        let expected_ru = format!("{}\n", waybar_json(Language::Ru));
+        assert_eq!(read_line(&mut client_a), expected_ru);
+        assert_eq!(read_line(&mut client_b), expected_ru);
+        assert_eq!(watchers.clients.len(), 2);
+    }
+
+    #[test]
+    fn disconnected_watch_clients_are_removed_silently() {
+        let mut watchers = Watchers::new();
+        let (daemon_a, client_a) = UnixStream::pair().unwrap();
+        let (daemon_b, mut client_b) = UnixStream::pair().unwrap();
+        watchers.add(daemon_a, Language::Ru);
+        watchers.add(daemon_b, Language::Ru);
+        assert_eq!(
+            read_line(&mut client_b),
+            format!("{}\n", waybar_json(Language::Ru))
+        );
+        drop(client_a);
+
+        watchers.broadcast(Language::Jp);
+
+        assert_eq!(watchers.clients.len(), 1);
+        assert_eq!(
+            read_line(&mut client_b),
+            format!("{}\n", waybar_json(Language::Jp))
+        );
+    }
+
+    #[test]
+    fn watch_line_decoding_keeps_split_utf8_sequences() {
+        let full = format!("{}\n", waybar_json(Language::Jp));
+        // Split inside the three-byte 日 character: a partial line must not be
+        // emitted or decoded until the rest arrives.
+        let split = full.find('日').unwrap() + 1;
+        let mut pending = full.as_bytes()[..split].to_vec();
+        assert_eq!(take_line(&mut pending), None);
+
+        pending.extend_from_slice(&full.as_bytes()[split..]);
+        assert_eq!(
+            take_line(&mut pending),
+            Some(waybar_json(Language::Jp).into_bytes())
+        );
+        assert!(pending.is_empty());
     }
 
     #[test]
