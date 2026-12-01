@@ -92,6 +92,24 @@ impl MruSwitcher {
         }
     }
 
+    /// Select a language directly. With `promote` it becomes the head of the
+    /// MRU list (`reji set`); otherwise only `cycle_pos` moves, leaving the
+    /// MRU order untouched (temporary password-field override and its undo).
+    /// Either way the current switch series is closed.
+    pub fn select(&mut self, lang: Language, promote: bool) {
+        let Some(pos) = self.order.iter().position(|&item| item == lang) else {
+            return;
+        };
+        if promote {
+            self.order.remove(pos);
+            self.order.insert(0, lang);
+            self.cycle_pos = 0;
+        } else {
+            self.cycle_pos = pos;
+        }
+        self.last_switch_at = None;
+    }
+
     /// Move the active language to the head of the MRU list and close the
     /// current series.
     pub fn commit_mru(&mut self) {
@@ -262,6 +280,33 @@ mod tests {
         let later = t0 + SWITCH_SERIES_TIMEOUT + SWITCH_SERIES_TIMEOUT + Duration::from_millis(1);
         assert_eq!(s.handle_switch(later), Language::En);
         assert_eq!(order(&s), vec![Language::Jp, Language::En, Language::Ru]);
+    }
+
+    #[test]
+    fn select_promotes_only_when_requested() {
+        // Independent tester: `set` must put the language at index 0, while
+        // a temporary override only moves the cursor without reordering.
+        let mut s = MruSwitcher::new();
+        let t0 = Instant::now();
+        s.handle_switch(t0); // RU, still [EN, RU, JP]
+
+        s.select(Language::Jp, true);
+        assert_eq!(s.current(), Language::Jp);
+        assert_eq!(s.order(), &[Language::Jp, Language::En, Language::Ru]);
+        assert_eq!(s.cycle_pos(), 0, "set must reset the cycle position");
+        assert_eq!(s.last_switch_at(), None, "set must end the series");
+
+        let promoted = order(&s);
+        s.select(Language::En, false);
+        assert_eq!(s.current(), Language::En);
+        assert_eq!(s.order(), promoted, "temporary override must not reorder");
+        assert_eq!(s.cycle_pos(), 1);
+
+        s.select(Language::Ru, false);
+        assert_eq!(s.current(), Language::Ru);
+        assert_eq!(s.order(), promoted);
+        assert_eq!(s.cycle_pos(), 2);
+        assert_eq!(s.last_switch_at(), None);
     }
 
     #[test]

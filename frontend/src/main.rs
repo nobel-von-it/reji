@@ -4,7 +4,7 @@ use calloop::RegistrationToken;
 use calloop::channel::{self, Event as ChannelEvent, Sender};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop_wayland_source::WaylandSource;
-use reji_engines::{InputEngine, Language, Modifiers, MruSwitcher};
+use reji_engines::{InputEngine, JpMode, Language, Modifiers, MruSwitcher};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
@@ -15,7 +15,8 @@ use tracing::{debug, info, warn};
 
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose;
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
     zwp_input_method_manager_v2::ZwpInputMethodManagerV2, zwp_input_method_v2::ZwpInputMethodV2,
@@ -61,8 +62,22 @@ fn has_bypass_modifier(modifiers: Modifiers) -> bool {
     modifiers.ctrl || modifiers.alt || modifiers.super_key
 }
 
-/// Waybar `custom/reji` payload for the current language.
-fn waybar_json(lang: Language) -> String {
+/// `zwp_text_input_v3.content_purpose` values for password and PIN fields.
+/// Unknown future values with these numbers are treated the same way.
+fn is_password_purpose(value: u32) -> bool {
+    matches!(value, 8 | 9)
+}
+
+/// Waybar `custom/reji` payload. JP shows the current Mozc composition
+/// submode instead of the generic language name.
+fn waybar_json(lang: Language, jp_mode: JpMode) -> String {
+    if lang == Language::Jp {
+        return format!(
+            r#"{{"text": "{}", "alt": "jp", "class": "jp", "tooltip": "{}"}}"#,
+            jp_mode.text(),
+            jp_mode.tooltip()
+        );
+    }
     format!(
         r#"{{"text": "{}", "alt": "{}", "class": "{}"}}"#,
         lang.waybar_text(),
@@ -72,8 +87,8 @@ fn waybar_json(lang: Language) -> String {
 }
 
 /// Write one newline-terminated update to a subscriber.
-fn write_update(stream: &mut UnixStream, lang: Language) -> std::io::Result<()> {
-    writeln!(stream, "{}", waybar_json(lang))
+fn write_update(stream: &mut UnixStream, lang: Language, jp_mode: JpMode) -> std::io::Result<()> {
+    writeln!(stream, "{}", waybar_json(lang, jp_mode))
 }
 
 /// Long-lived `reji watch` clients. Updates are tiny and writes are
@@ -89,17 +104,18 @@ impl Watchers {
     }
 
     /// Send the current state immediately, then keep the connection open.
-    fn add(&mut self, mut stream: UnixStream, lang: Language) {
-        if write_update(&mut stream, lang).is_ok() {
+    fn add(&mut self, mut stream: UnixStream, lang: Language, jp_mode: JpMode) {
+        if write_update(&mut stream, lang, jp_mode).is_ok() {
             let _ = stream.set_nonblocking(true);
             self.clients.push(stream);
         }
     }
 
-    /// Broadcast a language change; disconnected clients are dropped quietly.
-    fn broadcast(&mut self, lang: Language) {
+    /// Broadcast a language or JP submode change; disconnected clients are
+    /// dropped quietly.
+    fn broadcast(&mut self, lang: Language, jp_mode: JpMode) {
         self.clients.retain_mut(|stream| {
-            if write_update(stream, lang).is_ok() {
+            if write_update(stream, lang, jp_mode).is_ok() {
                 true
             } else {
                 debug!("dropping disconnected watch client");
@@ -140,6 +156,11 @@ struct App {
     mru: MruSwitcher,
     engine: Box<dyn InputEngine>,
     watchers: Watchers,
+    /// Language to restore when a password/PIN field loses focus. `Some(_)`
+    /// also means the effective language is temporarily forced to EN.
+    saved_lang_before_password: Option<Language>,
+    /// Last JP composition mode sent to `watch` subscribers.
+    jp_mode: JpMode,
 
     mods_depressed: u32,
     mods_latched: u32,
@@ -184,6 +205,8 @@ impl App {
             mru: MruSwitcher::new(),
             engine: reji_engines::make_engine(Language::En),
             watchers: Watchers::new(),
+            saved_lang_before_password: None,
+            jp_mode: JpMode::default(),
             mods_depressed: 0,
             mods_latched: 0,
             mods_locked: 0,
@@ -200,22 +223,85 @@ impl App {
 
     pub fn switch_language(&mut self) {
         self.bump_repeat();
+        if self.saved_lang_before_password.is_some() {
+            // Password fields are always EN; keep the saved language intact.
+            debug!("switch ignored while a password field is focused");
+            return;
+        }
         let current = self.mru.current();
         let next = self.mru.handle_switch(Instant::now());
 
         if next != current {
-            // Must happen while the current language is still JP: this applies
-            // SetPreedit to the input method before the engine is replaced.
-            let flush = self.engine.flush_preedit();
-            let _ = self.apply_action(flush, 0, 0, 0);
-            self.engine = reji_engines::make_engine(next);
+            self.replace_engine(next);
         }
         info!(
             "switched language to {} (mru: {:?})",
             next.as_str(),
             self.mru.order()
         );
-        self.watchers.broadcast(next);
+    }
+
+    /// Replace the active engine, flushing JP composition while it is still
+    /// installed, then notify watchers of the effective state.
+    fn replace_engine(&mut self, next: Language) {
+        let current = self.mru.current();
+        if next != current {
+            let flush = self.engine.flush_preedit();
+            let _ = self.apply_action(flush, 0, 0, 0);
+            self.engine = reji_engines::make_engine(next);
+            // JP starts its Mozc connection here, on first selection only.
+            if let Err(e) = self.engine.ensure_ready() {
+                warn!("failed to prepare {} engine: {e:#}", next.as_str());
+            }
+        }
+        self.jp_mode = self.engine.jp_mode();
+        self.watchers.broadcast(next, self.jp_mode);
+    }
+
+    /// Select a language explicitly; `promote` moves it to MRU index 0.
+    fn select_language(&mut self, lang: Language, promote: bool) {
+        self.bump_repeat();
+        self.mru.select(lang, promote);
+        self.replace_engine(lang);
+    }
+
+    /// `reji set <en|ru|jp>`: explicit choice, promoted in MRU.
+    pub fn set_language(&mut self, lang: Language) {
+        // An explicit choice overrides a temporary password-field EN.
+        self.saved_lang_before_password = None;
+        self.select_language(lang, true);
+        info!(
+            "set language to {} (mru: {:?})",
+            lang.as_str(),
+            self.mru.order()
+        );
+    }
+
+    fn enter_password_field(&mut self) {
+        if self.saved_lang_before_password.is_some() {
+            return;
+        }
+        let saved = self.mru.current();
+        info!("password/pin field: forcing EN (saved {})", saved.as_str());
+        self.saved_lang_before_password = Some(saved);
+        // MRU order stays exactly as it was; only the effective position moves.
+        self.select_language(Language::En, false);
+    }
+
+    fn leave_password_field(&mut self) {
+        if let Some(saved) = self.saved_lang_before_password.take() {
+            info!("password/pin field left: restoring {}", saved.as_str());
+            self.select_language(saved, false);
+        }
+    }
+
+    /// Push a changed Mozc composition mode to `watch` subscribers.
+    fn sync_jp_mode(&mut self) {
+        let mode = self.engine.jp_mode();
+        if mode != self.jp_mode {
+            self.jp_mode = mode;
+            self.watchers.broadcast(self.mru.current(), mode);
+        }
     }
 
     fn bump_repeat(&mut self) {
@@ -317,6 +403,7 @@ impl App {
             return;
         }
         let _ = self.apply_action(action, 0, state.keycode, 1);
+        self.sync_jp_mode();
     }
 
     fn is_modifier_key(&self, keycode: u32) -> bool {
@@ -452,6 +539,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             }
             Event::Deactivate => {
                 info!("input method deactivate");
+                state.leave_password_field();
+                // JP must revert an unfinished word before focus moves away.
+                let clear = state.engine.deactivate();
+                let _ = state.apply_action(clear, 0, 0, 0);
                 if let Some(vk) = &state.vk {
                     for &k in &state.pressed_virtual_keys {
                         vk.key(0, k, 0);
@@ -461,6 +552,20 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 state.stop_repeat();
                 if let Some(grab) = state.keyboard_grab.take() {
                     grab.release();
+                }
+            }
+            Event::ContentType { hint: _, purpose } => {
+                // Only password/PIN fields change behaviour: typing there must
+                // be plain latin input regardless of current or MRU language.
+                let password = match purpose {
+                    WEnum::Value(ContentPurpose::Password | ContentPurpose::Pin) => true,
+                    WEnum::Value(_) => false,
+                    WEnum::Unknown(value) => is_password_purpose(value),
+                };
+                if password {
+                    state.enter_password_field();
+                } else {
+                    state.leave_password_field();
                 }
             }
             Event::Done => {
@@ -552,8 +657,9 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
 
                 // Typing a printable character fixes the active language as
                 // the most recently used one. EN forwards printable keys too,
-                // so this must not depend on the engine action.
-                if pressed {
+                // so this must not depend on the engine action. Password
+                // fields must leave the MRU order untouched.
+                if pressed && state.saved_lang_before_password.is_none() {
                     state.mru.note_key_press(&utf8);
                 }
 
@@ -609,6 +715,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for App {
                         generation: state.repeat_generation,
                     });
                 }
+                state.sync_jp_mode();
             }
             GrabEvent::Modifiers {
                 serial: _,
@@ -653,6 +760,11 @@ fn socket_path() -> PathBuf {
     PathBuf::from(base).join("reji.sock")
 }
 
+/// Parse the daemon-side `set <lang>` command without imposing extra args.
+fn parse_set_command(cmd: &str) -> Option<Language> {
+    Language::parse(cmd.strip_prefix("set ")?.trim())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -666,6 +778,22 @@ fn main() -> Result<()> {
             "switch" | "status" => {
                 let mut stream = UnixStream::connect(&sp)?;
                 writeln!(stream, "{}", args[1])?;
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                print!("{}", String::from_utf8_lossy(&buf[..n]));
+                return Ok(());
+            }
+            "set" => {
+                let Some(value) = args.get(2) else {
+                    eprintln!("usage: reji set <en|ru|jp>");
+                    return Ok(());
+                };
+                let Some(lang) = Language::parse(value) else {
+                    eprintln!("invalid language: {value}");
+                    return Ok(());
+                };
+                let mut stream = UnixStream::connect(&sp)?;
+                writeln!(stream, "set {}", lang.as_str())?;
                 let mut buf = [0u8; 64];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 print!("{}", String::from_utf8_lossy(&buf[..n]));
@@ -828,9 +956,14 @@ fn main() -> Result<()> {
                             let _ = stream.write_all(b"ok\n");
                         } else if cmd == "status" {
                             let _ = writeln!(stream, "{}", app.mru.current().label());
+                        } else if let Some(lang) = parse_set_command(cmd) {
+                            app.set_language(lang);
+                            let _ = stream.write_all(b"ok\n");
+                        } else if cmd.starts_with("set ") {
+                            let _ = stream.write_all(b"invalid language\n");
                         } else if cmd == "watch" {
                             let lang = app.mru.current();
-                            app.watchers.add(stream, lang);
+                            app.watchers.add(stream, lang, app.jp_mode);
                         } else {
                             let _ = stream.write_all(b"unknown\n");
                         }
@@ -908,18 +1041,66 @@ mod tests {
 
     #[test]
     fn waybar_json_uses_waybar_custom_module_fields() {
+        let mode = JpMode::default();
         assert_eq!(
-            waybar_json(Language::En),
+            waybar_json(Language::En, mode),
             r#"{"text": "English", "alt": "en", "class": "en"}"#
         );
         assert_eq!(
-            waybar_json(Language::Ru),
+            waybar_json(Language::Ru, mode),
             r#"{"text": "Русский", "alt": "ru", "class": "ru"}"#
         );
         assert_eq!(
-            waybar_json(Language::Jp),
-            r#"{"text": "日本語", "alt": "jp", "class": "jp"}"#
+            waybar_json(Language::Jp, mode),
+            r#"{"text": "あ", "alt": "jp", "class": "jp", "tooltip": "Japanese (Hiragana)"}"#
         );
+    }
+
+    #[test]
+    fn jp_submodes_change_the_waybar_indicator() {
+        // Independent tester: check both the glyph and the tooltip for every
+        // composition mode Mozc can report.
+        for (mode, text, tooltip) in [
+            (JpMode::Hiragana, "あ", "Japanese (Hiragana)"),
+            (JpMode::FullKatakana, "ア", "Japanese (FullKatakana)"),
+            (JpMode::HalfKatakana, "ｱ", "Japanese (HalfKatakana)"),
+            (JpMode::Direct, "A", "Japanese (Direct)"),
+            (JpMode::HalfAscii, "A", "Japanese (HalfAscii)"),
+            (JpMode::FullAscii, "A", "Japanese (FullAscii)"),
+        ] {
+            let json = waybar_json(Language::Jp, mode);
+            assert!(json.contains(&format!(r#""text": "{text}""#)), "{json}");
+            assert!(
+                json.contains(&format!(r#""tooltip": "{tooltip}""#)),
+                "{json}"
+            );
+            assert!(json.contains(r#""class": "jp""#), "{json}");
+        }
+        // EN/RU must never leak a JP submode into their payload.
+        assert!(!waybar_json(Language::Ru, JpMode::HalfKatakana).contains("tooltip"));
+    }
+
+    #[test]
+    fn password_purposes_are_exactly_password_and_pin() {
+        for value in [8, 9] {
+            assert!(is_password_purpose(value), "purpose {value} is a password");
+        }
+        for value in [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, u32::MAX] {
+            assert!(
+                !is_password_purpose(value),
+                "purpose {value} is not a password"
+            );
+        }
+    }
+
+    #[test]
+    fn set_command_parser_accepts_only_supported_languages() {
+        assert_eq!(parse_set_command("set en"), Some(Language::En));
+        assert_eq!(parse_set_command("set RU"), Some(Language::Ru));
+        assert_eq!(parse_set_command("set jp\n"), Some(Language::Jp));
+        assert_eq!(parse_set_command("set de"), None);
+        assert_eq!(parse_set_command("set"), None);
+        assert_eq!(parse_set_command("switch"), None);
     }
 
     fn read_line(client: &mut UnixStream) -> String {
@@ -933,18 +1114,35 @@ mod tests {
         let mut watchers = Watchers::new();
         let (daemon_a, mut client_a) = UnixStream::pair().unwrap();
         let (daemon_b, mut client_b) = UnixStream::pair().unwrap();
-        watchers.add(daemon_a, Language::En);
-        watchers.add(daemon_b, Language::En);
+        watchers.add(daemon_a, Language::En, JpMode::default());
+        watchers.add(daemon_b, Language::En, JpMode::default());
 
-        let expected_en = format!("{}\n", waybar_json(Language::En));
+        let expected_en = format!("{}\n", waybar_json(Language::En, JpMode::default()));
         assert_eq!(read_line(&mut client_a), expected_en);
         assert_eq!(read_line(&mut client_b), expected_en);
 
-        watchers.broadcast(Language::Ru);
-        let expected_ru = format!("{}\n", waybar_json(Language::Ru));
+        watchers.broadcast(Language::Ru, JpMode::default());
+        let expected_ru = format!("{}\n", waybar_json(Language::Ru, JpMode::default()));
         assert_eq!(read_line(&mut client_a), expected_ru);
         assert_eq!(read_line(&mut client_b), expected_ru);
         assert_eq!(watchers.clients.len(), 2);
+    }
+
+    #[test]
+    fn watch_clients_receive_jp_submode_changes() {
+        let mut watchers = Watchers::new();
+        let (daemon, mut client) = UnixStream::pair().unwrap();
+        watchers.add(daemon, Language::Jp, JpMode::Hiragana);
+        assert_eq!(
+            read_line(&mut client),
+            format!("{}\n", waybar_json(Language::Jp, JpMode::Hiragana))
+        );
+
+        watchers.broadcast(Language::Jp, JpMode::FullKatakana);
+        assert_eq!(
+            read_line(&mut client),
+            format!("{}\n", waybar_json(Language::Jp, JpMode::FullKatakana))
+        );
     }
 
     #[test]
@@ -952,36 +1150,36 @@ mod tests {
         let mut watchers = Watchers::new();
         let (daemon_a, client_a) = UnixStream::pair().unwrap();
         let (daemon_b, mut client_b) = UnixStream::pair().unwrap();
-        watchers.add(daemon_a, Language::Ru);
-        watchers.add(daemon_b, Language::Ru);
+        watchers.add(daemon_a, Language::Ru, JpMode::default());
+        watchers.add(daemon_b, Language::Ru, JpMode::default());
         assert_eq!(
             read_line(&mut client_b),
-            format!("{}\n", waybar_json(Language::Ru))
+            format!("{}\n", waybar_json(Language::Ru, JpMode::default()))
         );
         drop(client_a);
 
-        watchers.broadcast(Language::Jp);
+        watchers.broadcast(Language::Jp, JpMode::default());
 
         assert_eq!(watchers.clients.len(), 1);
         assert_eq!(
             read_line(&mut client_b),
-            format!("{}\n", waybar_json(Language::Jp))
+            format!("{}\n", waybar_json(Language::Jp, JpMode::default()))
         );
     }
 
     #[test]
     fn watch_line_decoding_keeps_split_utf8_sequences() {
-        let full = format!("{}\n", waybar_json(Language::Jp));
-        // Split inside the three-byte 日 character: a partial line must not be
+        let full = format!("{}\n", waybar_json(Language::Jp, JpMode::Hiragana));
+        // Split inside a multi-byte character: a partial line must not be
         // emitted or decoded until the rest arrives.
-        let split = full.find('日').unwrap() + 1;
+        let split = full.find('あ').unwrap() + 1;
         let mut pending = full.as_bytes()[..split].to_vec();
         assert_eq!(take_line(&mut pending), None);
 
         pending.extend_from_slice(&full.as_bytes()[split..]);
         assert_eq!(
             take_line(&mut pending),
-            Some(waybar_json(Language::Jp).into_bytes())
+            Some(waybar_json(Language::Jp, JpMode::Hiragana).into_bytes())
         );
         assert!(pending.is_empty());
     }
@@ -993,5 +1191,73 @@ mod tests {
         let mods = modifiers_from_bits(2);
         assert!(!has_bypass_modifier(mods));
         assert!(!mods.shift && !mods.ctrl && !mods.alt && !mods.super_key);
+    }
+
+    fn test_app() -> App {
+        let (tx, _rx) = channel::channel::<RepeatMsg>();
+        App::new(tx).expect("xkb states must compile in tests")
+    }
+
+    #[test]
+    fn set_language_promotes_the_choice_and_resets_the_series() {
+        let mut app = test_app();
+        app.set_language(Language::Ru);
+        assert_eq!(app.mru.current(), Language::Ru);
+        assert_eq!(app.mru.order(), &[Language::Ru, Language::En, Language::Jp]);
+        assert_eq!(app.mru.cycle_pos(), 0);
+        assert_eq!(app.mru.last_switch_at(), None);
+        assert_eq!(app.watchers.clients.len(), 0);
+    }
+
+    #[test]
+    fn password_field_forces_en_without_reordering_mru() {
+        let mut app = test_app();
+        app.set_language(Language::Ru);
+        let before = app.mru.order().to_vec();
+
+        app.enter_password_field();
+        assert_eq!(app.saved_lang_before_password, Some(Language::Ru));
+        assert_eq!(app.mru.current(), Language::En);
+        assert_eq!(app.mru.order(), before, "MRU order must be preserved");
+
+        // Repeated ContentType events for the same field keep the saved language.
+        app.enter_password_field();
+        assert_eq!(app.saved_lang_before_password, Some(Language::Ru));
+        assert_eq!(app.mru.current(), Language::En);
+
+        // `switch` must not break the forced-EN state while typing a password.
+        app.switch_language();
+        assert_eq!(app.mru.current(), Language::En);
+        assert_eq!(app.mru.order(), before);
+
+        app.leave_password_field();
+        assert_eq!(app.saved_lang_before_password, None);
+        assert_eq!(app.mru.current(), Language::Ru);
+        assert_eq!(app.mru.order(), before);
+    }
+
+    #[test]
+    fn explicit_set_overrides_a_password_override() {
+        let mut app = test_app();
+        app.enter_password_field();
+        assert_eq!(app.mru.current(), Language::En);
+
+        app.set_language(Language::Ru);
+        assert_eq!(app.saved_lang_before_password, None);
+        assert_eq!(app.mru.current(), Language::Ru);
+        assert_eq!(app.mru.order(), &[Language::Ru, Language::En, Language::Jp]);
+
+        // Leaving a field that no longer exists must not undo the choice.
+        app.leave_password_field();
+        assert_eq!(app.mru.current(), Language::Ru);
+    }
+
+    #[test]
+    fn deactivate_restores_the_language_saved_before_a_password() {
+        let mut app = test_app();
+        app.set_language(Language::Ru);
+        app.enter_password_field();
+        app.leave_password_field();
+        assert_eq!(app.mru.current(), Language::Ru);
     }
 }

@@ -27,6 +27,10 @@ const KEY_DOWN: u32 = 0xff54;
 /// Transport abstraction so engine tests never need a running mozc_server.
 pub trait MozcClient: Send {
     fn call(&mut self, input: Input) -> Result<Output>;
+
+    /// Reset transport-level state after a failed RPC. The IPC client uses
+    /// this to forget that it already spawned `mozc_server`.
+    fn on_error(&mut self) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +38,77 @@ pub struct MozcCandidate {
     pub value: String,
     pub index: u32,
     pub id: Option<i32>,
+}
+
+/// Japanese composition mode reported by Mozc (`status.mode`). The label is
+/// what `reji watch` prints for Waybar while the JP engine is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JpMode {
+    #[default]
+    Hiragana,
+    FullKatakana,
+    HalfKatakana,
+    Direct,
+    HalfAscii,
+    FullAscii,
+}
+
+impl JpMode {
+    /// Map a Mozc `CompositionMode` value to a displayable submode.
+    pub fn from_proto(mode: i32) -> Self {
+        match mode {
+            composition_mode::DIRECT => Self::Direct,
+            composition_mode::FULL_KATAKANA => Self::FullKatakana,
+            composition_mode::HALF_ASCII => Self::HalfAscii,
+            composition_mode::FULL_ASCII => Self::FullAscii,
+            composition_mode::HALF_KATAKANA => Self::HalfKatakana,
+            _ => Self::Hiragana,
+        }
+    }
+
+    pub fn to_proto(self) -> i32 {
+        match self {
+            Self::Direct => composition_mode::DIRECT,
+            Self::Hiragana => composition_mode::HIRAGANA,
+            Self::FullKatakana => composition_mode::FULL_KATAKANA,
+            Self::HalfAscii => composition_mode::HALF_ASCII,
+            Self::FullAscii => composition_mode::FULL_ASCII,
+            Self::HalfKatakana => composition_mode::HALF_KATAKANA,
+        }
+    }
+
+    /// Short indicator for the Waybar module.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Hiragana => "あ",
+            Self::FullKatakana => "ア",
+            Self::HalfKatakana => "ｱ",
+            Self::Direct | Self::HalfAscii | Self::FullAscii => "A",
+        }
+    }
+
+    /// Human-readable name used in the Waybar tooltip.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hiragana => "Hiragana",
+            Self::FullKatakana => "FullKatakana",
+            Self::HalfKatakana => "HalfKatakana",
+            Self::Direct => "Direct",
+            Self::HalfAscii => "HalfAscii",
+            Self::FullAscii => "FullAscii",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Hiragana => "Japanese (Hiragana)",
+            Self::FullKatakana => "Japanese (FullKatakana)",
+            Self::HalfKatakana => "Japanese (HalfKatakana)",
+            Self::Direct => "Japanese (Direct)",
+            Self::HalfAscii => "Japanese (HalfAscii)",
+            Self::FullAscii => "Japanese (FullAscii)",
+        }
+    }
 }
 
 /// Pure result of translating one Mozc `Output`. Candidates are kept for the
@@ -47,6 +122,8 @@ pub struct MozcResponse {
     pub focused_index: Option<u32>,
     pub candidate_count: u32,
     pub state: EngineState,
+    /// Composition mode from `status.mode`; used by `reji watch`.
+    pub mode: JpMode,
 }
 
 #[derive(Default)]
@@ -55,6 +132,7 @@ pub struct MozcEngine {
     session_id: Option<u64>,
     preedit: String,
     state: EngineState,
+    mode: JpMode,
     /// Keys whose press was consumed by Mozc; their releases must be consumed
     /// instead of producing a virtual-key up without a matching down.
     consumed_keys: HashSet<u32>,
@@ -102,14 +180,14 @@ impl MozcEngine {
             key: None,
             command: Some(SessionCommand {
                 command_type: session_command_type::TURN_ON_IME,
-                composition_mode: Some(composition_mode::HIRAGANA),
+                composition_mode: Some(self.mode.to_proto()),
             }),
         })?;
         self.session_id = Some(id);
         Ok(())
     }
 
-    fn send_input(&mut self, mut input: Input) -> Result<Output> {
+    fn send_input_once(&mut self, mut input: Input) -> Result<Output> {
         self.ensure_session()?;
         let id = self
             .session_id
@@ -120,6 +198,24 @@ impl MozcEngine {
             .as_mut()
             .ok_or_else(|| anyhow!("Mozc client is unavailable"))?;
         client.call(input)
+    }
+
+    /// A broken pipe usually means `mozc_server` restarted. Drop the session,
+    /// let the transport reconnect (and respawn the server if needed), create
+    /// a fresh session, then try the original input exactly one more time.
+    fn send_input(&mut self, input: Input) -> Result<Output> {
+        match self.send_input_once(input.clone()) {
+            Ok(output) => Ok(output),
+            Err(first) => {
+                warn!("Mozc IPC failed ({first:#}); reconnecting and retrying once");
+                if let Some(client) = self.client.as_mut() {
+                    client.on_error();
+                }
+                self.session_id = None;
+                self.send_input_once(input)
+                    .map_err(|second| anyhow!("Mozc IPC failed after retry: {second:#}"))
+            }
+        }
     }
 
     fn send_session_command(&mut self, command_type: i32) -> Result<Output> {
@@ -147,6 +243,16 @@ impl MozcEngine {
         let response = parse_output(output);
         self.preedit = response.preedit.clone();
         self.state = response.state;
+        // A response without status/mode must not reset a known submode.
+        if output
+            .status
+            .as_ref()
+            .and_then(|status| status.mode)
+            .or(output.mode)
+            .is_some()
+        {
+            self.mode = response.mode;
+        }
         self.last_response = Some(response.clone());
         response
     }
@@ -263,6 +369,15 @@ fn preedit_text_and_cursor(preedit: &super::proto::Preedit) -> (String, usize) {
 /// Translate a Mozc `Output` without touching any I/O state.
 pub fn parse_output(output: &Output) -> MozcResponse {
     let consumed = output.consumed.unwrap_or(false);
+    // Mozc moved the mode into `status`; older responses only have the
+    // deprecated top-level field, so keep it as a fallback.
+    let mode = output
+        .status
+        .as_ref()
+        .and_then(|status| status.mode)
+        .or(output.mode)
+        .map(JpMode::from_proto)
+        .unwrap_or_default();
     let (preedit, cursor) = output
         .preedit
         .as_ref()
@@ -337,12 +452,21 @@ pub fn parse_output(output: &Output) -> MozcResponse {
         focused_index,
         candidate_count,
         state,
+        mode,
     }
 }
 
 impl InputEngine for MozcEngine {
     fn state(&self) -> EngineState {
         self.state
+    }
+
+    fn ensure_ready(&mut self) -> Result<()> {
+        self.ensure_session()
+    }
+
+    fn jp_mode(&self) -> JpMode {
+        self.mode
     }
 
     fn reset(&mut self) {
@@ -361,6 +485,23 @@ impl InputEngine for MozcEngine {
         self.preedit.clear();
         self.state = EngineState::Idle;
         self.last_response = None;
+        EngineAction::SetPreedit {
+            text: String::new(),
+            cursor_begin: 0,
+            cursor_end: 0,
+        }
+    }
+
+    fn deactivate(&mut self) -> EngineAction {
+        if self.preedit.is_empty() {
+            return EngineAction::Consume;
+        }
+        // Unfinished composition must not surface in the next focused field.
+        self.revert_if_active();
+        self.preedit.clear();
+        self.state = EngineState::Idle;
+        self.last_response = None;
+        self.consumed_keys.clear();
         EngineAction::SetPreedit {
             text: String::new(),
             cursor_begin: 0,
@@ -405,8 +546,10 @@ mod tests {
     use super::*;
     use crate::KeyEvent;
     use crate::mozc::proto::{
-        CandidateWindow, Preedit, Result as MozcResult, candidate_window, preedit,
+        CandidateWindow, Preedit, Result as MozcResult, Status, candidate_window, composition_mode,
+        preedit,
     };
+    use anyhow::anyhow;
 
     #[derive(Debug, Default, Clone)]
     struct FakeClient {
@@ -467,7 +610,7 @@ mod tests {
             consumed: Some(true),
             result,
             preedit,
-            candidate_window: None,
+            ..Output::default()
         }
     }
 
@@ -706,5 +849,257 @@ mod tests {
             EngineAction::PassThrough
         );
         assert!(calls.recorded_calls().is_empty());
+    }
+
+    #[derive(Default, Clone)]
+    struct FlakyClient {
+        calls: Arc<Mutex<Vec<Input>>>,
+        errors: Arc<Mutex<usize>>,
+        fail_keys: Arc<Mutex<usize>>,
+    }
+
+    impl FlakyClient {
+        fn recorded_calls(&self) -> Vec<Input> {
+            self.calls.lock().expect("mutex").clone()
+        }
+    }
+
+    impl MozcClient for FlakyClient {
+        fn call(&mut self, input: Input) -> Result<Output> {
+            self.calls.lock().expect("mutex").push(input.clone());
+            let mut fail_keys = self.fail_keys.lock().expect("mutex");
+            if input.command_type == input_type::SEND_KEY && *fail_keys > 0 {
+                *fail_keys -= 1;
+                drop(fail_keys);
+                return Err(anyhow!("broken pipe"));
+            }
+            drop(fail_keys);
+            Ok(match input.command_type {
+                input_type::CREATE_SESSION => Output {
+                    id: Some(99),
+                    ..Output::default()
+                },
+                input_type::SEND_KEY => {
+                    consumed_output(Some(preedit(1, vec![segment("あ")])), None)
+                }
+                _ => Output::default(),
+            })
+        }
+
+        fn on_error(&mut self) {
+            *self.errors.lock().expect("mutex") += 1;
+        }
+    }
+
+    #[test]
+    fn ensure_ready_creates_the_session_lazily_and_only_once() {
+        let fake = FakeClient::with_outputs(session_outputs());
+        let calls = fake.clone();
+        let mut engine = MozcEngine::with_client(Box::new(fake));
+        assert!(
+            calls.recorded_calls().is_empty(),
+            "no Mozc I/O may happen before JP is selected"
+        );
+
+        assert!(engine.ensure_ready().is_ok());
+        assert_eq!(engine.state(), EngineState::Idle);
+        let recorded = calls.recorded_calls();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].command_type, input_type::CREATE_SESSION);
+        assert_eq!(
+            recorded[1].command.as_ref().expect("turn-on").command_type,
+            session_command_type::TURN_ON_IME
+        );
+
+        assert!(engine.ensure_ready().is_ok());
+        assert_eq!(
+            calls.recorded_calls().len(),
+            2,
+            "an existing session must be reused"
+        );
+    }
+
+    #[test]
+    fn status_mode_drives_the_jp_watch_indicator() {
+        let mut output = consumed_output(Some(preedit(1, vec![segment("あ")])), None);
+        output.status = Some(Status {
+            activated: Some(true),
+            mode: Some(composition_mode::HALF_KATAKANA),
+            comeback_mode: Some(composition_mode::HIRAGANA),
+        });
+        // The deprecated top-level mode must never win over status.mode.
+        output.mode = Some(composition_mode::HIRAGANA);
+        assert_eq!(parse_output(&output).mode, JpMode::HalfKatakana);
+
+        for (value, expected) in [
+            (composition_mode::DIRECT, JpMode::Direct),
+            (composition_mode::HIRAGANA, JpMode::Hiragana),
+            (composition_mode::FULL_KATAKANA, JpMode::FullKatakana),
+            (composition_mode::HALF_ASCII, JpMode::HalfAscii),
+            (composition_mode::FULL_ASCII, JpMode::FullAscii),
+            (composition_mode::HALF_KATAKANA, JpMode::HalfKatakana),
+        ] {
+            let output = Output {
+                status: Some(Status {
+                    mode: Some(value),
+                    ..Status::default()
+                }),
+                ..Output::default()
+            };
+            assert_eq!(parse_output(&output).mode, expected, "mode value {value}");
+        }
+
+        // Older servers may omit `status` entirely.
+        let deprecated = Output {
+            mode: Some(composition_mode::FULL_KATAKANA),
+            ..Output::default()
+        };
+        assert_eq!(parse_output(&deprecated).mode, JpMode::FullKatakana);
+        assert_eq!(parse_output(&Output::default()).mode, JpMode::Hiragana);
+    }
+
+    #[test]
+    fn engine_exposes_the_last_reported_submode() {
+        let mut outputs = session_outputs();
+        let mut key_output = consumed_output(Some(preedit(1, vec![segment("カ")])), None);
+        key_output.status = Some(Status {
+            mode: Some(composition_mode::FULL_KATAKANA),
+            ..Status::default()
+        });
+        outputs.push(key_output);
+        let mut engine = MozcEngine::with_client(Box::new(FakeClient::with_outputs(outputs)));
+        assert_eq!(engine.jp_mode(), JpMode::Hiragana);
+        assert_eq!(
+            engine.handle_key(event(true, 30, 0x6b, "k")),
+            EngineAction::SetPreedit {
+                text: "カ".to_string(),
+                cursor_begin: 3,
+                cursor_end: 3,
+            }
+        );
+        assert_eq!(engine.jp_mode(), JpMode::FullKatakana);
+
+        // A later response without a status field must not reset the mode.
+        engine.apply_output(&consumed_output(
+            Some(preedit(2, vec![segment("カ"), segment("タ")])),
+            None,
+        ));
+        assert_eq!(engine.jp_mode(), JpMode::FullKatakana);
+    }
+
+    #[test]
+    fn deactivate_reverts_and_clears_an_unfinished_word() {
+        let mut outputs = session_outputs();
+        outputs.push(consumed_output(Some(preedit(1, vec![segment("き")])), None));
+        let fake = FakeClient::with_outputs(outputs);
+        let calls = fake.clone();
+        let mut engine = MozcEngine::with_client(Box::new(fake));
+        assert_eq!(
+            engine.handle_key(event(true, 30, 0x6b, "k")),
+            EngineAction::SetPreedit {
+                text: "き".to_string(),
+                cursor_begin: 3,
+                cursor_end: 3,
+            }
+        );
+        assert_eq!(engine.state(), EngineState::Composing);
+
+        assert_eq!(
+            engine.deactivate(),
+            EngineAction::SetPreedit {
+                text: String::new(),
+                cursor_begin: 0,
+                cursor_end: 0,
+            }
+        );
+        assert_eq!(engine.state(), EngineState::Idle);
+        assert!(engine.last_response().is_none());
+
+        let recorded = calls.recorded_calls();
+        assert_eq!(recorded.len(), 4, "REVERT must be sent to Mozc");
+        let last = recorded.last().expect("revert call");
+        assert_eq!(last.id, Some(77));
+        assert_eq!(
+            last.command.as_ref().expect("command").command_type,
+            session_command_type::REVERT
+        );
+
+        // A second deactivate with no composition must be completely silent.
+        assert_eq!(engine.deactivate(), EngineAction::Consume);
+        assert_eq!(calls.recorded_calls().len(), 4);
+    }
+
+    #[test]
+    fn deactivate_without_a_composition_never_touches_ipc() {
+        let fake = FakeClient::with_outputs(Vec::new());
+        let calls = fake.clone();
+        let mut engine = MozcEngine::with_client(Box::new(fake));
+        assert_eq!(engine.deactivate(), EngineAction::Consume);
+        assert!(calls.recorded_calls().is_empty());
+    }
+
+    #[test]
+    fn broken_pipe_recreates_the_session_and_retries_once() {
+        let client = FlakyClient {
+            fail_keys: Arc::new(Mutex::new(1)),
+            ..FlakyClient::default()
+        };
+        let calls = client.clone();
+        let errors = client.errors.clone();
+        let mut engine = MozcEngine::with_client(Box::new(client));
+        assert_eq!(
+            engine.handle_key(event(true, 30, 0x6b, "k")),
+            EngineAction::SetPreedit {
+                text: "あ".to_string(),
+                cursor_begin: 3,
+                cursor_end: 3,
+            }
+        );
+
+        let recorded = calls.recorded_calls();
+        let types: Vec<i32> = recorded.iter().map(|input| input.command_type).collect();
+        assert_eq!(
+            types,
+            vec![
+                input_type::CREATE_SESSION,
+                input_type::SEND_COMMAND,
+                input_type::SEND_KEY,
+                input_type::CREATE_SESSION,
+                input_type::SEND_COMMAND,
+                input_type::SEND_KEY,
+            ],
+            "reconnect must create a new session before the single retry"
+        );
+        assert_eq!(*errors.lock().expect("mutex"), 1, "on_error called once");
+        assert_eq!(recorded[5].id, Some(99));
+        assert_eq!(engine.state(), EngineState::Composing);
+    }
+
+    #[test]
+    fn two_failures_stop_after_one_retry_and_pass_the_key_through() {
+        let client = FlakyClient {
+            fail_keys: Arc::new(Mutex::new(2)),
+            ..FlakyClient::default()
+        };
+        let calls = client.clone();
+        let mut engine = MozcEngine::with_client(Box::new(client));
+        assert_eq!(
+            engine.handle_key(event(true, 30, 0x6b, "k")),
+            EngineAction::PassThrough,
+            "no virtual-key down was injected, so the release must not be consumed"
+        );
+        let recorded = calls.recorded_calls();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|input| input.command_type == input_type::SEND_KEY)
+                .count(),
+            2,
+            "exactly one retry is allowed"
+        );
+        assert_eq!(
+            engine.handle_key(event(false, 30, 0x6b, "k")),
+            EngineAction::PassThrough
+        );
     }
 }

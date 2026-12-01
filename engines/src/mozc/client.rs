@@ -168,6 +168,12 @@ fn is_valid_key(key: &str) -> bool {
 }
 
 impl MozcClient for MozcIpcClient {
+    fn on_error(&mut self) {
+        // The next connect() must be allowed to respawn mozc_server if the
+        // previous process died and left a stale IPC key file behind.
+        self.spawned = false;
+    }
+
     fn call(&mut self, input: Input) -> Result<Output> {
         let mut stream = self.connect()?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;

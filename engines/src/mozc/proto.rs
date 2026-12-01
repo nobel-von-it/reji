@@ -42,6 +42,10 @@ pub mod session_command_type {
 pub mod composition_mode {
     pub const DIRECT: i32 = 0;
     pub const HIRAGANA: i32 = 1;
+    pub const FULL_KATAKANA: i32 = 2;
+    pub const HALF_ASCII: i32 = 3;
+    pub const FULL_ASCII: i32 = 4;
+    pub const HALF_KATAKANA: i32 = 5;
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -88,6 +92,9 @@ pub struct SessionCommand {
 pub struct Output {
     #[prost(uint64, optional, tag = "1")]
     pub id: Option<u64>,
+    /// Deprecated upstream field; kept as a fallback when `status` is absent.
+    #[prost(int32, optional, tag = "2")]
+    pub mode: Option<i32>,
     #[prost(bool, optional, tag = "3")]
     pub consumed: Option<bool>,
     #[prost(message, optional, tag = "4")]
@@ -96,6 +103,19 @@ pub struct Output {
     pub preedit: Option<Preedit>,
     #[prost(message, optional, tag = "6")]
     pub candidate_window: Option<CandidateWindow>,
+    /// Current IME status; `status.mode` is the authoritative composition mode.
+    #[prost(message, optional, tag = "13")]
+    pub status: Option<Status>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Status {
+    #[prost(bool, optional, tag = "1")]
+    pub activated: Option<bool>,
+    #[prost(int32, optional, tag = "2")]
+    pub mode: Option<i32>,
+    #[prost(int32, optional, tag = "3")]
+    pub comeback_mode: Option<i32>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -218,6 +238,7 @@ mod tests {
         };
         let output = Output {
             id: None,
+            mode: None,
             consumed: Some(true),
             result: None,
             preedit: Some(Preedit {
@@ -225,6 +246,7 @@ mod tests {
                 segments: vec![segment("あ"), segment("い")],
             }),
             candidate_window: None,
+            status: None,
         };
         let bytes = output.encode_to_vec();
         let decoded = Output::decode(bytes.as_slice()).expect("valid Output");

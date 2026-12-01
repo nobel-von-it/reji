@@ -10,7 +10,11 @@
 mod mozc;
 mod mru;
 
-pub use mozc::{MozcCandidate, MozcClient, MozcEngine, MozcIpcClient, MozcResponse, parse_output};
+use anyhow::Result;
+
+pub use mozc::{
+    JpMode, MozcCandidate, MozcClient, MozcEngine, MozcIpcClient, MozcResponse, parse_output,
+};
 pub use mru::{MruSwitcher, SWITCH_SERIES_TIMEOUT};
 
 /// State of the input engine finite state machine.
@@ -74,10 +78,27 @@ pub trait InputEngine: Send {
     fn reset(&mut self);
     fn handle_key(&mut self, event: KeyEvent) -> EngineAction;
 
+    /// Called when this engine becomes active. JP uses it to start/connect to
+    /// `mozc_server` lazily; no I/O happens for EN/RU.
+    fn ensure_ready(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Clear any active composition before switching away from this engine.
     /// Only JP overrides it; other engines have no preedit to drop.
     fn flush_preedit(&mut self) -> EngineAction {
         EngineAction::Consume
+    }
+
+    /// Called when the input method loses focus. Only JP has a composition
+    /// that must be reverted and an action that clears the visible preedit.
+    fn deactivate(&mut self) -> EngineAction {
+        EngineAction::Consume
+    }
+
+    /// Composition submode reported to `reji watch`; irrelevant for EN/RU.
+    fn jp_mode(&self) -> JpMode {
+        JpMode::default()
     }
 }
 
@@ -464,6 +485,16 @@ mod tests {
         );
         assert_eq!(en.flush_preedit(), EngineAction::Consume);
         assert_eq!(ru.flush_preedit(), EngineAction::Consume);
+    }
+
+    #[test]
+    fn en_and_ru_have_no_lazy_setup_no_deactivate_action_and_no_jp_mode() {
+        // Non-JP engines must stay completely silent for the new trait hooks.
+        for mut engine in [make_engine(Language::En), make_engine(Language::Ru)] {
+            assert!(engine.ensure_ready().is_ok());
+            assert_eq!(engine.deactivate(), EngineAction::Consume);
+            assert_eq!(engine.jp_mode(), JpMode::Hiragana);
+        }
     }
 
     #[test]
