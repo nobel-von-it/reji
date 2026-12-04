@@ -228,24 +228,21 @@ impl App {
             debug!("switch ignored while a password field is focused");
             return;
         }
-        let current = self.mru.current();
+        let previous = self.mru.current();
         let next = self.mru.handle_switch(Instant::now());
-
-        if next != current {
-            self.replace_engine(next);
-        }
+        self.apply_language_change(previous, next);
         info!(
             "switched language to {} (mru: {:?})",
-            next.as_str(),
+            self.mru.current().as_str(),
             self.mru.order()
         );
     }
 
-    /// Replace the active engine, flushing JP composition while it is still
-    /// installed, then notify watchers of the effective state.
-    fn replace_engine(&mut self, next: Language) {
-        let current = self.mru.current();
-        if next != current {
+    /// Apply an MRU change: swap the engine only when the effective language
+    /// actually changed, then notify watchers of the current state.
+    fn apply_language_change(&mut self, previous: Language, next: Language) {
+        if next != previous {
+            // Flush JP preedit while the old engine is still installed.
             let flush = self.engine.flush_preedit();
             let _ = self.apply_action(flush, 0, 0, 0);
             self.engine = reji_engines::make_engine(next);
@@ -255,14 +252,15 @@ impl App {
             }
         }
         self.jp_mode = self.engine.jp_mode();
-        self.watchers.broadcast(next, self.jp_mode);
+        self.watchers.broadcast(self.mru.current(), self.jp_mode);
     }
 
     /// Select a language explicitly; `promote` moves it to MRU index 0.
     fn select_language(&mut self, lang: Language, promote: bool) {
         self.bump_repeat();
+        let previous = self.mru.current();
         self.mru.select(lang, promote);
-        self.replace_engine(lang);
+        self.apply_language_change(previous, self.mru.current());
     }
 
     /// `reji set <en|ru|jp>`: explicit choice, promoted in MRU.
