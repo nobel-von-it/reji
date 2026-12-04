@@ -14,4 +14,6 @@ package() {
   cd "$startdir/.."
   install -Dm755 "target/release/reji" "$pkgdir/usr/bin/reji"
   install -Dm644 "packaging/reji.service" "$pkgdir/usr/lib/systemd/user/reji.service"
+  install -Dm644 "assets/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/reji.png"
+  install -Dm644 "packaging/reji.desktop" "$pkgdir/usr/share/applications/reji.desktop"
 }

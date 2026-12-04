@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=reji
+GenericName=Wayland IME
+Comment=Minimalist Wayland Input Method Editor for Niri (EN/RU/JP)
+Exec=reji
+Icon=reji
+Terminal=false
+Type=Application
+Categories=System;Utility;
+Keywords=ime;input;method;keyboard;niri;wayland;
+StartupNotify=false
