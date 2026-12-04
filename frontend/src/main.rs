@@ -1258,4 +1258,53 @@ mod tests {
         app.leave_password_field();
         assert_eq!(app.mru.current(), Language::Ru);
     }
+
+    #[test]
+    fn set_language_swaps_the_actual_engine() {
+        // Regression: Waybar state and the active engine must move together.
+        let mut app = test_app();
+        let en_press = reji_engines::KeyEvent {
+            pressed: true,
+            keycode: 30,
+            keysym: 0x61,
+            utf8: "a".into(),
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(
+            app.engine.handle_key(en_press),
+            reji_engines::EngineAction::PassThrough
+        );
+
+        app.set_language(Language::Ru);
+        let ru_press = reji_engines::KeyEvent {
+            pressed: true,
+            keycode: 30,
+            keysym: 0,
+            utf8: "ф".into(),
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(
+            app.engine.handle_key(ru_press),
+            reji_engines::EngineAction::Commit("ф".into())
+        );
+    }
+
+    #[test]
+    fn switch_language_swaps_the_actual_engine() {
+        let mut app = test_app();
+        app.switch_language(); // EN -> RU (first series)
+        assert_eq!(app.mru.current(), Language::Ru);
+
+        let ru_press = reji_engines::KeyEvent {
+            pressed: true,
+            keycode: 30,
+            keysym: 0,
+            utf8: "й".into(),
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(
+            app.engine.handle_key(ru_press),
+            reji_engines::EngineAction::Commit("й".into())
+        );
+    }
 }
