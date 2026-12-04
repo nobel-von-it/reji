@@ -1,0 +1,17 @@
+pkgname=reji
+pkgver=0.1.0
+pkgrel=1
+arch=('x86_64')
+depends=('libxkbcommon')
+makedepends=('cargo')
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 "target/release/reji" "$pkgdir/usr/bin/reji"
+  install -Dm644 "packaging/reji.service" "$pkgdir/usr/lib/systemd/user/reji.service"
+}
