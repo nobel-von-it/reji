@@ -1,2 +1,7 @@
 target/
 Cargo.lock
+
+# makepkg build artifacts
+packaging/pkg/
+packaging/src/
+packaging/*.pkg.tar.zst
