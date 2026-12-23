@@ -7,7 +7,7 @@ makedepends=('cargo')
 
 build() {
   cd "$startdir/.."
-  cargo build --release --locked
+  cargo build --release --locked --target-dir target
 }
 
 package() {
